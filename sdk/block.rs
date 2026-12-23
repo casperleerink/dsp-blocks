@@ -10,6 +10,15 @@ pub type Frames = [f32; FRAMES];
 /// Left and right.
 pub type Stereo = [Frames; 2];
 
+/// One of the notes a block with `voices` hears at the same time.
+#[repr(C)]
+pub struct Voice {
+    /// 1 while the note is held.
+    pub gate: Frames,
+    pub freq: Frames,
+    pub velocity: Frames,
+}
+
 #[doc(hidden)]
 #[repr(C)]
 pub struct Memory<const INPUTS: usize, Params> {
@@ -29,19 +38,32 @@ macro_rules! block {
         $block:ident,
         about: $about:literal,
         inputs: $inputs:literal,
+        $(voices: $voices:literal,)?
         $(latency_ms: $latency:literal,)?
         params: { $($name:ident: $default:literal in $min:literal..=$max:literal, $unit:ident, $doc:literal;)* }
     ) => {
         pub const INPUTS: usize = $inputs;
 
         #[repr(C)]
-        pub struct Params { $(#[doc = $doc] pub $name: $crate::Frames,)* }
+        pub struct Params {
+            $(#[doc = $doc] pub $name: $crate::Frames,)*
+            $(pub voices: [$crate::Voice; $voices],)?
+        }
 
         static MEMORY: $crate::Global<$crate::Memory<INPUTS, Params>> =
             $crate::Global(::std::cell::UnsafeCell::new($crate::Memory {
                 inputs: [[[0.0; $crate::FRAMES]; 2]; INPUTS],
                 output: [[0.0; $crate::FRAMES]; 2],
-                params: Params { $($name: [$default; $crate::FRAMES],)* },
+                params: Params {
+                    $($name: [$default; $crate::FRAMES],)*
+                    $(voices: [const {
+                        $crate::Voice {
+                            gate: [0.0; $crate::FRAMES],
+                            freq: [440.0; $crate::FRAMES],
+                            velocity: [0.0; $crate::FRAMES],
+                        }
+                    }; $voices],)?
+                },
             }));
         static BLOCK: $crate::Global<Option<$block>> =
             $crate::Global(::std::cell::UnsafeCell::new(None));
@@ -50,6 +72,7 @@ macro_rules! block {
         pub extern "C" fn describe() -> *const u8 {
             concat!(
                 "about ", $about, "\ninputs ", $inputs, "\n",
+                $("voices ", $voices, "\n",)?
                 $("latency_ms ", $latency, "\n",)?
                 $("param ", stringify!($name), " ", $default, " ", $min, " ", $max, " ",
                     stringify!($unit), " ", $doc, "\n",)*

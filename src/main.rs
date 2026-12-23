@@ -70,7 +70,7 @@ struct Run {
     arguments: Vec<String>,
     #[arg(short, long)]
     out: PathBuf,
-    /// A JSON file of notes for an instrument, or - for stdin:
+    /// A JSON file of notes, or - for stdin:
     /// [{"at": 0, "length": 0.5, "note": "C4", "velocity": 0.8}]. A note can hold any setting of
     /// the block, as a number or as [[seconds, value], ...] from its start
     #[arg(long)]
@@ -81,7 +81,7 @@ struct Run {
     /// Without --notes: how long an instrument holds its one note
     #[arg(long, default_value_t = 0.5, conflicts_with = "notes")]
     hold: f32,
-    /// The exact length, for an effect or a source without notes
+    /// The exact length
     #[arg(long)]
     seconds: Option<f32>,
     /// The most a sound rings on after its end, in seconds
@@ -106,13 +106,14 @@ fn run(command: Command) -> Result<()> {
     match command {
         Command::List => {
             for (block, own) in host::list()? {
-                let kind = match (block.description.gate(), block.description.inputs) {
-                    (Some(_), _) => "instrument",
-                    (None, 0) => "source",
-                    (None, _) => "effect",
+                let kind = match (block.description.inputs, block.description.plays_notes()) {
+                    (0, true) => "instrument",
+                    (0, false) => "source",
+                    (_, false) => "effect",
+                    (_, true) => "effect that hears notes",
                 };
                 let own = if own { " (in ./blocks)" } else { "" };
-                println!("{:12} {kind:10}  {}{own}", block.name, block.description.about);
+                println!("{:12} {kind:23}  {}{own}", block.name, block.description.about);
             }
             Ok(())
         }
@@ -146,7 +147,7 @@ fn info(block: &Block) -> Result<()> {
         println!("  {:12} {range:24} default {:<8} {}", param.name, param.default, param.about);
     }
     let sounds: String = (0..description.inputs).map(|i| format!(" in{}.wav", i + 1)).collect();
-    let notes = if description.gate().is_some() { " --notes notes.json" } else { "" };
+    let notes = if description.plays_notes() { " --notes notes.json" } else { "" };
     let first = description.params.iter().find(|param| param.name != "gate");
     let setting = first.map_or(String::new(), |param| format!(" {}={}", param.name, param.default));
     println!("\n  dsp run {}{sounds}{notes}{setting} -o out.wav", block.name);
@@ -182,15 +183,26 @@ impl Run {
             values[index] = Some(value.with_context(|| name.to_owned())?);
         }
 
-        let sound = if description.inputs > 0 {
-            ensure!(!sounds.is_empty(), "`{}` is an effect: give it a sound, in.wav", block.name);
-            ensure!(self.notes.is_none(), "`{}` is an effect: it plays no notes", block.name);
-            render::effect(&block, &sounds, &values, self.seconds, self.tail)?
+        ensure!(
+            description.inputs == 0 || !sounds.is_empty(),
+            "`{}` is an effect: give it a sound, in.wav",
+            block.name
+        );
+        let notes = (self.notes.as_ref())
+            .map(|path| Note::score(&read(path)?, 60.0 / self.bpm.unwrap_or(60.0)))
+            .transpose()?;
+        ensure!(notes.is_none() || description.plays_notes(), "`{}` plays no notes", block.name);
+
+        let sound = if description.inputs > 0 || description.voices > 0 {
+            ensure!(
+                description.voices == 0 || notes.is_some(),
+                "`{}` hears notes: give it --notes",
+                block.name
+            );
+            let notes = notes.unwrap_or_default();
+            render::whole(&block, rate, &sounds, &notes, &values, self.seconds, self.tail)?
         } else if description.gate().is_some() {
-            let notes = match &self.notes {
-                Some(path) => Note::score(&read(path)?, 60.0 / self.bpm.unwrap_or(60.0))?,
-                None => vec![Note::single(self.hold)],
-            };
+            let notes = notes.unwrap_or_else(|| vec![Note::single(self.hold)]);
             let mut sound = render::notes(&block, rate, &notes, &values, self.tail)?;
             if let Some(seconds) = self.seconds {
                 sound.resize((seconds * rate as f32).round() as usize);
@@ -198,7 +210,7 @@ impl Run {
             sound
         } else {
             let seconds = self.seconds.context("it plays until it is stopped: give --seconds")?;
-            render::source(&block, rate, &values, seconds)?
+            render::whole(&block, rate, &[], &[], &values, Some(seconds), self.tail)?
         };
         save(&sound, &self.out)
     }

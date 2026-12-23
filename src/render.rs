@@ -1,20 +1,21 @@
 //! Runs a block over a sound or over notes.
 
+use std::array::from_fn;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Number, Value as Json};
 
-use crate::host::{Block, FRAMES, Frames, Param};
+use crate::host::{Block, FRAMES, Param, VOICE_ROWS};
 use crate::sound::Sound;
 
 /// Quieter than this is silence.
 const QUIET: f32 = 1e-5;
 /// How long a note must be silent before it is over.
 const NOTE_REST: f32 = 0.25;
-/// How long an effect must be, which is longer than the space between two echoes.
-const EFFECT_REST: f32 = 4.1;
+/// How long a whole piece must be, which is longer than the space between two echoes.
+const WHOLE_REST: f32 = 4.1;
 
 /// What a setting is over time.
 #[derive(Clone, Debug)]
@@ -50,6 +51,16 @@ impl Value {
         Self::fixed(number(text)?, param)
     }
 
+    fn json(json: &Json, param: &Param) -> Result<Self> {
+        match json {
+            Json::Number(_) => Self::fixed(serde_json::from_value(json.clone())?, param),
+            _ => serde_json::from_value(json.clone())
+                .context("not a number or a list of [seconds, value]")
+                .and_then(|points| Self::points(points, param)),
+        }
+        .with_context(|| param.name.clone())
+    }
+
     fn fixed(value: f32, param: &Param) -> Result<Self> {
         check(value, param)?;
         Ok(Self::Fixed(value))
@@ -62,22 +73,21 @@ impl Value {
         Ok(Self::Points(points))
     }
 
-    fn fill(&self, start: usize, rate: u32, frames: &mut Frames) {
-        for (i, frame) in frames.iter_mut().enumerate() {
-            *frame = match self {
-                Self::Fixed(value) => *value,
-                Self::Sound(sound) => *sound.get(start + i).or(sound.last()).unwrap_or(&0.0),
-                Self::Points(points) => {
-                    let time = (start + i) as f32 / rate as f32;
-                    let after = points.partition_point(|point| point.0 <= time);
-                    match (after.checked_sub(1).map(|i| points[i]), points.get(after)) {
-                        (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (time - a.0) / (b.0 - a.0),
-                        (Some(a), None) => a.1,
-                        (None, Some(b)) => b.1,
-                        (None, None) => 0.0,
-                    }
+    /// After `index` samples.
+    fn at(&self, index: usize, rate: u32) -> f32 {
+        match self {
+            Self::Fixed(value) => *value,
+            Self::Sound(sound) => *sound.get(index).or(sound.last()).unwrap_or(&0.0),
+            Self::Points(points) => {
+                let time = index as f32 / rate as f32;
+                let after = points.partition_point(|point| point.0 <= time);
+                match (after.checked_sub(1).map(|i| points[i]), points.get(after)) {
+                    (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (time - a.0) / (b.0 - a.0),
+                    (Some(a), None) => a.1,
+                    (None, Some(b)) => b.1,
+                    (None, None) => 0.0,
                 }
-            };
+            }
         }
     }
 }
@@ -114,8 +124,8 @@ impl Note {
         Ok(notes)
     }
 
-    /// The settings of the block for this note, over those of the whole run.
-    fn values(&self, block: &Block, shared: &[Option<Value>]) -> Result<Vec<Option<Value>>> {
+    /// Its settings, with its pitch as `freq`.
+    fn settings(&self) -> Result<Map<String, Json>> {
         ensure!(self.at >= 0.0, "`at` is before the start");
         ensure!(self.length > 0.0, "`length` must be above 0");
         let mut params = self.params.clone();
@@ -123,21 +133,96 @@ impl Note {
             let freq = Number::from_f64(f64::from(frequency(note)?)).context("no such pitch")?;
             ensure!(params.insert("freq".into(), freq.into()).is_none(), "give `note` or `freq`");
         }
+        Ok(params)
+    }
+
+    /// The settings of the block for this note, over those of the whole run.
+    fn values(&self, block: &Block, shared: &[Option<Value>]) -> Result<Vec<Option<Value>>> {
         let mut values = shared.to_vec();
-        for (name, json) in &params {
+        for (name, json) in &self.settings()? {
             let index = param(block, name)?;
             ensure!(name != "gate", "`length` sets the gate");
-            let param = &block.description.params[index];
-            let value = match json {
-                Json::Number(_) => Value::fixed(serde_json::from_value(json.clone())?, param),
-                _ => serde_json::from_value(json.clone())
-                    .context("not a number or a list of [seconds, value]")
-                    .and_then(|points| Value::points(points, param)),
-            };
-            values[index] = Some(value.with_context(|| name.clone())?);
+            values[index] = Some(Value::json(json, &block.description.params[index])?);
         }
         Ok(values)
     }
+
+    /// This note for a block that hears all notes. The voice comes later.
+    fn heard(&self, rate: u32) -> Result<Heard> {
+        let settings = self.settings()?;
+        if let Some(name) = settings.keys().find(|name| !["freq", "velocity"].contains(&&***name)) {
+            bail!("`{name}`: a note of this block has only a pitch and a `velocity`");
+        }
+        let value = |name: &str, min, max, unit: &str| {
+            let param = Param {
+                name: name.into(),
+                default: 0.8,
+                min,
+                max,
+                unit: unit.into(),
+                about: String::new(),
+            };
+            settings.get(name).map(|json| Value::json(json, &param)).transpose()
+        };
+        let start = frames(self.at, rate);
+        Ok(Heard {
+            voice: 0,
+            start,
+            end: start + frames(self.length, rate).max(1),
+            freq: value("freq", 5.0, 20000.0, "Hz")?.context("give it a `note` or a `freq`")?,
+            velocity: value("velocity", 0.0, 1.0, "ratio")?.unwrap_or(Value::Fixed(0.8)),
+        })
+    }
+}
+
+/// A note as one voice of a block hears it, in samples.
+struct Heard {
+    voice: usize,
+    start: usize,
+    end: usize,
+    freq: Value,
+    velocity: Value,
+}
+
+impl Heard {
+    /// Gives every note the voice that has been free for longest, so the last note can ring out.
+    fn all(notes: &[Note], voices: usize, rate: u32) -> Result<Vec<Self>> {
+        let mut heard = (notes.iter().enumerate())
+            .map(|(i, note)| note.heard(rate).with_context(|| format!("note {}", i + 1)))
+            .collect::<Result<Vec<_>>>()?;
+        heard.sort_by_key(|note| note.start);
+        let mut free = vec![None; voices];
+        for note in &mut heard {
+            // A voice needs a sample of rest to hear that the next note is a new one.
+            note.voice = (0..voices)
+                .filter(|&voice| free[voice].is_none_or(|end| end < note.start))
+                .min_by_key(|&voice| free[voice])
+                .with_context(|| {
+                    let time = note.start as f32 / rate as f32;
+                    format!("more than {voices} notes at once at {time:.2} s")
+                })?;
+            free[note.voice] = Some(note.end);
+        }
+        Ok(heard)
+    }
+
+    /// The rows of `voice`, which keeps its pitch after the note.
+    fn rows(notes: &[Self], voice: usize, start: usize, rate: u32) -> [[f32; FRAMES]; VOICE_ROWS] {
+        let mut rows = [[0.0; FRAMES], [440.0; FRAMES], [0.0; FRAMES]];
+        for note in notes.iter().filter(|note| note.voice == voice && note.start < start + FRAMES) {
+            for i in note.start.saturating_sub(start)..FRAMES {
+                let index = start + i - note.start;
+                rows[0][i] = f32::from(u8::from(start + i < note.end));
+                rows[1][i] = note.freq.at(index, rate);
+                rows[2][i] = note.velocity.at(index, rate);
+            }
+        }
+        rows
+    }
+}
+
+fn frames(seconds: f32, rate: u32) -> usize {
+    (seconds * rate as f32).round() as usize
 }
 
 /// The frequency of `C4`, `Bb3`, `F#5` or a MIDI number.
@@ -184,6 +269,7 @@ fn run(
     rate: u32,
     inputs: &[Sound],
     values: &[Option<Value>],
+    notes: &[Heard],
     length: Length,
 ) -> Result<Sound> {
     let mut running = block.start(rate)?;
@@ -193,7 +279,6 @@ fn run(
     let latency = (block.description.latency_ms * rate as f32 / 1000.0).round() as usize;
     let mut sound = Sound::silent(rate, 0);
     let mut heard = 0;
-    let mut row = [0.0; FRAMES];
     loop {
         let start = sound.len();
         let over = match length {
@@ -208,7 +293,7 @@ fn run(
         for (index, input) in inputs.iter().enumerate() {
             for (side, samples) in input.sides.iter().enumerate() {
                 let samples = samples.get(start..).unwrap_or_default();
-                row = [0.0; FRAMES];
+                let mut row = [0.0; FRAMES];
                 row.iter_mut().zip(samples).for_each(|(x, sample)| *x = *sample);
                 running.set_input(index, side, &row);
             }
@@ -218,9 +303,13 @@ fn run(
                 None => {}
                 Some(Value::Fixed(_)) if start > 0 => {}
                 Some(value) => {
-                    value.fill(start, rate, &mut row);
-                    running.set_param(param, &row);
+                    running.set_param(param, &from_fn(|i| value.at(start + i, rate)));
                 }
+            }
+        }
+        for voice in 0..block.description.voices {
+            for (index, row) in Heard::rows(notes, voice, start, rate).iter().enumerate() {
+                running.set_voice(voice, index, row);
             }
         }
         let frames = running.process()?;
@@ -255,50 +344,50 @@ pub fn notes(
     tail: f32,
 ) -> Result<Sound> {
     let gate = block.description.gate().context("it has no `gate`, so it plays no notes")?;
-    let frames = |seconds: f32| (seconds * rate as f32).round() as usize;
     let mut whole = Sound::silent(rate, 0);
     for (index, note) in notes.iter().enumerate() {
         let sound = (|| {
             let mut values = note.values(block, shared)?;
-            let held = frames(note.length).max(1);
+            let held = frames(note.length, rate).max(1);
             let mut on = vec![1.0; held];
             on.push(0.0);
             values[gate] = Some(Value::Sound(on));
-            let length =
-                Length::UntilSilent { least: held, rest: frames(NOTE_REST), longest: frames(tail) };
-            let mut sound = run(block, rate, &[], &values, length)?;
+            let length = Length::UntilSilent {
+                least: held,
+                rest: frames(NOTE_REST, rate),
+                longest: frames(tail, rate),
+            };
+            let mut sound = run(block, rate, &[], &values, &[], length)?;
             sound.resize(sound.end(QUIET));
             Ok::<_, anyhow::Error>(sound)
         })()
         .with_context(|| format!("note {}", index + 1))?;
-        whole.add(&sound, frames(note.at), 1.0);
+        whole.add(&sound, frames(note.at, rate), 1.0);
     }
     Ok(whole)
 }
 
-pub fn effect(
+/// One copy of the block for the whole piece: an effect, or a block that hears all notes.
+pub fn whole(
     block: &Block,
+    rate: u32,
     inputs: &[Sound],
+    notes: &[Note],
     values: &[Option<Value>],
     seconds: Option<f32>,
     tail: f32,
 ) -> Result<Sound> {
-    let rate = inputs[0].rate;
-    let frames = |seconds: f32| (seconds * rate as f32).round() as usize;
+    let notes = Heard::all(notes, block.description.voices, rate)?;
+    let ends = inputs.iter().map(Sound::len).chain(notes.iter().map(|note| note.end));
     let length = match seconds {
-        Some(seconds) => Length::Exact(frames(seconds)),
+        Some(seconds) => Length::Exact(frames(seconds, rate)),
         None => Length::UntilSilent {
-            least: inputs[0].len(),
-            rest: frames(EFFECT_REST),
-            longest: frames(tail),
+            least: ends.max().unwrap_or(0),
+            rest: frames(WHOLE_REST, rate),
+            longest: frames(tail, rate),
         },
     };
-    run(block, rate, inputs, values, length)
-}
-
-pub fn source(block: &Block, rate: u32, values: &[Option<Value>], seconds: f32) -> Result<Sound> {
-    let length = Length::Exact((seconds * rate as f32).round() as usize);
-    run(block, rate, &[], values, length)
+    run(block, rate, inputs, values, &notes, length)
 }
 
 #[cfg(test)]
@@ -360,12 +449,49 @@ mod tests {
     }
 
     #[test]
-    fn instruments_are_in_tune() {
-        let synth = [("detune", 0.0), ("cutoff", 20000.0)];
-        assert_in_tune(&Block::find("synth").unwrap(), &synth);
-        for damp in [0.0, 0.5, 1.0] {
-            assert_in_tune(&Block::find("pluck").unwrap(), &[("decay", 20.0), ("damp", damp)]);
+    fn a_block_with_voices_hears_every_note() {
+        let folder = tempfile::tempdir().unwrap();
+        let (source, wasm) = (folder.path().join("organ.rs"), folder.path().join("organ.wasm"));
+        let organ = "use block::*;
+            block! { Organ, about: \"Sines.\", inputs: 0, voices: 2, params: {} }
+            struct Organ { rate: f32, phases: [f64; 2] }
+            impl Organ {
+                fn new(rate: f32) -> Self { Self { rate, phases: [0.0; 2] } }
+                fn process(&mut self, _: &[Stereo; INPUTS], output: &mut Stereo, params: &Params) {
+                    for i in 0..FRAMES {
+                        output[0][i] = 0.0;
+                        for (voice, phase) in params.voices.iter().zip(&mut self.phases) {
+                            *phase += f64::from(voice.freq[i] / self.rate);
+                            output[0][i] += (*phase * std::f64::consts::TAU).sin() as f32
+                                * voice.gate[i] * voice.velocity[i];
+                        }
+                    }
+                }
+            }";
+        std::fs::write(&source, organ).unwrap();
+        compile::compile(&source, folder.path(), &wasm).unwrap();
+        let block = Block::open(&wasm).unwrap();
+        let play = |score: &str| {
+            whole(&block, RATE, &[], &Note::score(score, 1.0).unwrap(), &[], None, 1.0)
+        };
+
+        let chord = r#"{"at": 0, "length": 1, "note": "A3"}, {"at": 0, "length": 1, "note": "E4", "velocity": 0.5}"#;
+        let sound =
+            play(&format!(r#"[{chord}, {{"at": 1.5, "length": 0.5, "note": "C4"}}]"#)).unwrap();
+        for hz in [220.0, 329.628] {
+            assert!(cents_off(&sound, hz).abs() < 3.0);
         }
+        let left = &sound.sides[0];
+        let peak = |from: f32, to: f32| {
+            let range = frames(from, RATE)..frames(to, RATE);
+            left[range].iter().fold(0f32, |most, x| most.max(x.abs()))
+        };
+        assert!((peak(0.0, 1.0) - 1.3).abs() < 0.01, "both notes, each as loud as it was asked");
+        assert_eq!(peak(1.0, 1.5), 0.0);
+        assert_eq!(left.len(), frames(2.0, RATE));
+
+        let error = play(&format!(r#"[{chord}, {{"at": 0.5, "length": 1, "note": "C4"}}]"#));
+        assert!(error.is_err_and(|error| error.to_string().contains("more than 2 notes")));
     }
 
     #[test]
@@ -378,12 +504,8 @@ mod tests {
                             .map(|param| Some(Value::Fixed(end(param))))
                             .collect();
                         // It fails by itself on a value that is not a number.
-                        let sound = if block.description.gate().is_some() {
-                            notes(&block, RATE, &[Note::single(0.5)], &ends, 1.0).unwrap()
-                        } else {
-                            let inputs = vec![loud(); block.description.inputs];
-                            effect(&block, &inputs, &ends, None, 5.0).unwrap()
-                        };
+                        let inputs = vec![loud(); block.description.inputs];
+                        let sound = whole(&block, RATE, &inputs, &[], &ends, None, 5.0).unwrap();
                         let peak = sound.peak();
                         assert!(peak < 1000.0, "{} runs away to {peak}", block.name);
                     }
@@ -397,11 +519,12 @@ mod tests {
         let limiter = Block::find("limiter").unwrap();
         let mut sound = loud();
         let set = values(&limiter, &[("gain", 20.0), ("ceiling", -3.0)]);
-        let limited = effect(&limiter, &[sound.clone()], &set, None, 1.0).unwrap();
+        let limited = whole(&limiter, RATE, &[sound.clone()], &[], &set, None, 1.0).unwrap();
         assert!(limited.peak() <= 10f32.powf(-3.0 / 20.0) + 1e-6);
 
         sound.sides.iter_mut().flatten().for_each(|x| *x *= 0.05);
-        let quiet = effect(&limiter, &[sound.clone()], &values(&limiter, &[]), None, 1.0).unwrap();
+        let quiet = whole(&limiter, RATE, &[sound.clone()], &[], &values(&limiter, &[]), None, 1.0)
+            .unwrap();
         assert_eq!(quiet.len(), sound.len());
         for (a, b) in quiet.sides.iter().flatten().zip(sound.sides.iter().flatten()) {
             assert!((a - b).abs() < 1e-5);

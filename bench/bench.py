@@ -15,7 +15,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 # Outside the repository, so an agent without the tool does not find it.
-HOME = REPO.parent / "dsp-bench"
+BENCH = REPO.parent / "dsp-bench"
+HOME = BENCH / os.environ.get("ROUND", "round-2")
+# What the agent with the tool gets besides the tool: blocks, and programs with their manual.
+EXTRAS = BENCH / "extras"
 JOBS, RESULTS, RUNS, VOTES = HOME / "jobs", HOME / "results", HOME / "runs.json", HOME / "votes.json"
 BRIEFS = json.loads((HERE / "briefs.json").read_text())
 LIMIT_MB = 1000
@@ -41,7 +44,10 @@ def start(brief, model, method):
         wrapper = folder / "tools/dsp"
         wrapper.write_text('#!/bin/sh\nRUSTUP_TOOLCHAIN=1.98.1 exec "$(dirname "$0")/dsp-bin" "$@"\n')
         wrapper.chmod(0o755)
-        shutil.copy(REPO / "skill/SKILL.md", folder / "tools/SKILL.md")
+        (folder / "tools/SKILL.md").write_text((REPO / "skill/SKILL.md").read_text() + (EXTRAS / "skill.md").read_text())
+        shutil.copytree(EXTRAS / "blocks", folder / "blocks")
+        for extra in (EXTRAS / "tools").iterdir():
+            shutil.copy(extra, folder / "tools")
         tool = "\nThe `dsp` command line tool is there for you, at `tools/dsp`. Read `tools/SKILL.md` before you start.\n"
     save(RUNS, load(RUNS) | {job: {"brief": brief, "model": model, "method": method, "started": time.time()}})
     print(f"""{BRIEFS[brief]["text"]}

@@ -8,6 +8,8 @@ use wasmtime::{Engine, Instance, Memory, Module, Store, TypedFunc};
 
 pub const FRAMES: usize = 128;
 pub type Frames = [f32; FRAMES];
+/// Gate, freq and velocity.
+pub const VOICE_ROWS: usize = 3;
 
 const BUILT_IN: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
 /// Where a project keeps its own blocks and those of others.
@@ -27,6 +29,8 @@ pub struct Param {
 pub struct Description {
     pub about: String,
     pub inputs: usize,
+    /// How many notes one copy hears at the same time. 0: a block with a gate plays one note.
+    pub voices: usize,
     pub latency_ms: f32,
     pub params: Vec<Param>,
 }
@@ -40,6 +44,7 @@ impl Description {
                 match word {
                     "about" => description.about = rest.into(),
                     "inputs" => description.inputs = rest.parse()?,
+                    "voices" => description.voices = rest.parse()?,
                     "latency_ms" => description.latency_ms = rest.parse()?,
                     "param" => description.params.push(Param::parse(rest)?),
                     _ => bail!("no such word: `{word}`"),
@@ -56,9 +61,16 @@ impl Description {
         self.params.iter().position(|param| param.name == name)
     }
 
-    /// A block with a gate plays notes.
     pub fn gate(&self) -> Option<usize> {
         self.param("gate")
+    }
+
+    pub fn plays_notes(&self) -> bool {
+        self.voices > 0 || self.gate().is_some()
+    }
+
+    fn rows(&self) -> usize {
+        self.inputs * 2 + 2 + self.params.len() + self.voices * VOICE_ROWS
     }
 }
 
@@ -136,13 +148,12 @@ impl Block {
         let prepare = export::<f32, u32>(&mut store, &instance, "prepare")?;
         let process = export::<(), ()>(&mut store, &instance, "process")?;
         let at = prepare.call(&mut store, rate as f32).map_err(|error| anyhow!(error))? as usize;
-        let inputs = self.description.inputs;
-        let rows = inputs * 2 + 2 + self.description.params.len();
+        let Description { inputs, ref params, .. } = self.description;
         ensure!(
-            at + rows * FRAMES * 4 <= memory.data_size(&store),
+            at + self.description.rows() * FRAMES * 4 <= memory.data_size(&store),
             "`prepare` points outside its memory"
         );
-        Ok(Running { store, memory, process, at, inputs })
+        Ok(Running { store, memory, process, at, inputs, params: params.len() })
     }
 }
 
@@ -181,13 +192,14 @@ fn memory(store: &mut Store<()>, instance: &Instance) -> Result<Memory> {
     instance.get_memory(store, "memory").context("it does not export its `memory`")
 }
 
-/// One running copy of a block, with its own memory: an effect, or one note of an instrument.
+/// One running copy of a block, with its own memory.
 pub struct Running {
     store: Store<()>,
     memory: Memory,
     process: TypedFunc<(), ()>,
     at: usize,
     inputs: usize,
+    params: usize,
 }
 
 impl Running {
@@ -210,6 +222,11 @@ impl Running {
 
     pub fn set_param(&mut self, param: usize, values: &Frames) {
         self.write(self.inputs * 2 + 2 + param, values);
+    }
+
+    /// `row` is one of `VOICE_ROWS`.
+    pub fn set_voice(&mut self, voice: usize, row: usize, values: &Frames) {
+        self.write(self.inputs * 2 + 2 + self.params + voice * VOICE_ROWS + row, values);
     }
 
     pub fn process(&mut self) -> Result<[Frames; 2]> {

@@ -3,7 +3,7 @@
 //
 //   import { loadBlock } from "./dsp-blocks.js";
 //   const context = new AudioContext(); // after a click: browsers block sound before one
-//   const synth = await loadBlock(context, "synth.wasm");
+//   const horn = await loadBlock(context, "horn.wasm");
 //   const reverb = await loadBlock(context, "reverb.wasm");
 //
 //   const space = reverb.node({ size: 0.8 });
@@ -11,7 +11,11 @@
 //   space.parameters.get("mix").linearRampToValueAtTime(0.6, context.currentTime + 2);
 //
 //   // One note or hit, which cleans up after itself.
-//   synth.play({ freq: 440, length: 0.2 }).connect(space);
+//   horn.play({ freq: 440, length: 0.2 }).connect(space);
+//
+//   // A block with `voices` is one node that hears all notes.
+//   const choir = harmonizer.node();
+//   choir.note({ at: context.currentTime + 1, length: 2, freq: 220, velocity: 0.8 });
 
 /** Loads a block once per context. `url` is its .wasm. */
 export async function loadBlock(context, url) {
@@ -19,7 +23,7 @@ export async function loadBlock(context, url) {
   if (!response.ok) throw new Error(`${url}: ${response.status}`);
   const wasm = await response.arrayBuffer();
   const { exports } = (await WebAssembly.instantiate(wasm)).instance;
-  const { inputs, params } = parse(exports);
+  const { inputs, voices, params } = parse(exports);
   const name = `dsp-block-${++loaded}`;
   const source = `(${worklet})(${JSON.stringify({ name, inputs, params, quiet: 1e-5 })})`;
   const script = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
@@ -33,12 +37,14 @@ export async function loadBlock(context, url) {
         throw new Error(`${url} has no "${setting}". It has: ${params.map((param) => param.name).join(", ")}`);
       }
     }
-    return new AudioWorkletNode(context, name, {
+    const made = new AudioWorkletNode(context, name, {
       numberOfInputs: inputs,
       outputChannelCount: [2],
       parameterData: settings,
       processorOptions: { wasm, once },
     });
+    if (voices > 0) made.note = player(context, made, voices);
+    return made;
   };
 
   /** Plays one note of an instrument, `length` seconds from the time `at`. */
@@ -52,6 +58,25 @@ export async function loadBlock(context, url) {
 }
 
 let loaded = 0;
+
+/** Gives each note the voice that has been free for longest, or takes the one that ends first. */
+function player(context, node, voices) {
+  const free = Array(voices).fill(-Infinity);
+  return ({ at = context.currentTime, length = 0.2, freq, velocity = 0.8 }) => {
+    const voice = free.indexOf(Math.min(...free)) + 1;
+    const param = (name) => node.parameters.get(`${name}${voice}`);
+    let start = Math.max(at, context.currentTime);
+    if (free[voice - 1] >= start) {
+      // A voice needs a sample of rest to hear that the next note is a new one.
+      param("gate").cancelScheduledValues(start).setValueAtTime(0, start);
+      start += 2 / context.sampleRate;
+    }
+    param("freq").setValueAtTime(freq, start);
+    param("velocity").setValueAtTime(velocity, start);
+    param("gate").setValueAtTime(1, start).setValueAtTime(0, start + length);
+    free[voice - 1] = start + length;
+  };
+}
 
 function parse(exports) {
   const bytes = new Uint8Array(exports.memory.buffer, exports.describe());
@@ -68,7 +93,16 @@ function parse(exports) {
       about: about.join(" "),
     };
   });
-  return { inputs: Number(after("inputs")[0] ?? 0), params };
+  // Their rows come after those of the settings, so here they are settings too.
+  const voices = Number(after("voices")[0] ?? 0);
+  for (let voice = 1; voice <= voices; voice++) {
+    params.push(
+      { name: `gate${voice}`, defaultValue: 0, minValue: 0, maxValue: 1 },
+      { name: `freq${voice}`, defaultValue: 440, minValue: 5, maxValue: 20000 },
+      { name: `velocity${voice}`, defaultValue: 0, minValue: 0, maxValue: 1 },
+    );
+  }
+  return { inputs: Number(after("inputs")[0] ?? 0), voices, params };
 }
 
 // Runs on the audio thread, so it sees nothing of this file.

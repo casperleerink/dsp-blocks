@@ -1,0 +1,12 @@
+[package]
+name = "block"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "What a dsp-blocks block of more than one file is made with"
+publish = false
+
+[lib]
+path = "block.rs"
+
+[workspace]
