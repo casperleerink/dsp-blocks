@@ -1,0 +1,27 @@
+{
+  "door": {
+    "title": "Spaceship door",
+    "file": "sound.wav",
+    "text": "A sound effect for a game: a heavy door on a spaceship closes. The locks release, the door slides, it slams shut with real weight, and the room rings after it. 3 to 4 seconds."
+  },
+  "levelup": {
+    "title": "Level up",
+    "file": "sound.wav",
+    "text": "The level-up sound of a cosy fantasy game: a short reward that feels warm and magical. Not 8-bit. 2 to 3 seconds."
+  },
+  "underwater": {
+    "title": "Underwater level (loop)",
+    "file": "sound.wav",
+    "text": "Background music for a calm underwater level in a game. The player hears it for a long time, so it must not get annoying. 30 to 40 seconds, and the end must run into the start without a gap or a click."
+  },
+  "credits": {
+    "title": "End credits song",
+    "file": "sound.wav",
+    "text": "The instrumental song under the end credits of an indie game: warm and hopeful, with a melody people remember. A clear intro, verse, chorus and ending. 75 to 90 seconds."
+  },
+  "hover": {
+    "title": "Hover car (live in the browser)",
+    "file": "live.js",
+    "text": "The engine of a hover car in a browser game, made live with the Web Audio API so it follows the player. Write `live.js`, an ES module with `export async function start(context, output)`. It connects its sound to the AudioNode `output`, starts it, and returns `{ set(speed, boost), stop() }`. The game calls `set` every frame, with speed from 0 to 1 and boost true or false. Standing still is a quiet idle, full speed is exciting, and boost is a clear kick on top. Any other file `live.js` needs sits next to it and is loaded relative to `import.meta.url`. No build step, no CDN."
+  }
+}
