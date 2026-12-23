@@ -48,7 +48,7 @@ def start(brief, model, method):
 
 Deliver `{BRIEFS[brief]["file"]}`{" (48 kHz stereo)" if BRIEFS[brief]["file"].endswith(".wav") else ""} in `{folder}`. Make it as good as you can: a person will listen to it.
 {tool}
-- Work only in that folder. Do not look at other folders or projects on this machine.
+- Go to that folder first and work only there. Do not look at other folders or projects on this machine, also not the one you start in.
 - Make every sound yourself, with code. No downloaded samples or soundfonts, no AI audio service. Any language or library is fine; install packages only inside the folder.
 - The machine has little memory. Run one heavy process at a time and keep it under {LIMIT_MB} MB, or it is stopped.
 - Do it yourself, without subagents, and do not ask questions.

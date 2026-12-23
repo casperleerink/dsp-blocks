@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Which one is better?</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d8d8dc, #3a3a40); --on: light-dark(#1f5fd0, #7fb0ff); }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 2.5rem auto; padding: 0 1rem; }
+  section { border-top: 1px solid var(--line); padding: 1.5rem 0; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 0; }
+  p { margin: .4rem 0 1rem; opacity: .75; }
+  button, textarea { font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; padding: .5rem 1rem; }
+  button { cursor: pointer; } button:focus-visible, textarea:focus-visible { outline: 2px solid var(--on); }
+  button[aria-pressed="true"] { border-color: var(--on); color: var(--on); box-shadow: inset 0 0 0 1px var(--on); }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .6rem 0; }
+  .row > span { min-width: 4.5rem; } input[type="range"] { flex: 1; min-width: 10rem; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 3rem; resize: vertical; }
+</style>
+<h1>Which one is better?</h1>
+<p>Each test has two versions of the same request, at the same loudness. Switching keeps your place in the sound. Your answers are saved as you go: <b id="count"></b>.</p>
+<main></main>
+<script type="module">
+  const tests = __TESTS__;
+  const votes = __VOTES__;
+  let context, stop = () => {};
+
+  const make = (tag, props = {}, ...children) => {
+    const element = Object.assign(document.createElement(tag), props);
+    element.append(...children);
+    return element;
+  };
+  const press = (buttons, on) => buttons.forEach((button) => button.setAttribute("aria-pressed", String(button === on)));
+  const count = () => {
+    const done = tests.filter((test) => { const vote = votes[key(test)]; return vote?.job || vote?.same; }).length;
+    document.querySelector("#count").textContent = `${done} of ${tests.length} done`;
+  };
+  const key = (test) => test.versions.map((version) => version.job).join("+");
+  const save = (test, change) => {
+    votes[key(test)] = { ...votes[key(test)], ...change };
+    count();
+    fetch("/votes", { method: "POST", body: JSON.stringify(votes) }).catch(() => alert("Not saved: is the server still running?"));
+  };
+
+  function file(test) {
+    const players = test.versions.map(({ url, gain }) => Object.assign(new Audio(url), { preload: "auto", volume: gain, loop: test.loop }));
+    let current = 0;
+    return {
+      play(index) {
+        const at = players[current].ended || players[current].paused ? 0 : players[current].currentTime;
+        players[current].pause();
+        current = index;
+        players[index].currentTime = at < players[index].duration ? at : 0;
+        players[index].play();
+      },
+      stop: () => players.forEach((player) => player.pause()),
+      controls: [],
+    };
+  }
+
+  // A loop has to join exactly, which an <audio> element does not do.
+  function loop(test) {
+    const sounds = test.versions.map(() => null);
+    let source, started = 0;
+    const halt = () => { source?.stop(); source = null; };
+    return {
+      async play(index) {
+        sounds[index] ??= await context.decodeAudioData(await (await fetch(test.versions[index].url)).arrayBuffer());
+        const at = source ? context.currentTime - started : 0;
+        halt();
+        source = new AudioBufferSourceNode(context, { buffer: sounds[index], loop: true });
+        source.connect(new GainNode(context, { gain: test.versions[index].gain })).connect(context.destination);
+        source.start(0, at % sounds[index].duration);
+        started = context.currentTime - at;
+      },
+      stop: halt,
+      controls: [make("p", { textContent: "This one loops. Listen past the end once, too." })],
+    };
+  }
+
+  function live(test) {
+    const speed = make("input", { type: "range", min: 0, max: 1, step: 0.001, value: 0, ariaLabel: "Speed" });
+    const boost = make("button", { textContent: "Hold for boost" });
+    let engine, output, frame, boosting = false;
+    boost.onpointerdown = () => (boosting = true);
+    addEventListener("pointerup", () => (boosting = false));
+    const halt = () => { cancelAnimationFrame(frame); engine?.stop(); engine = null; setTimeout((old) => old?.disconnect(), 300, output); };
+    return {
+      async play(index) {
+        halt();
+        const { url, gain } = test.versions[index];
+        output = new GainNode(context, { gain });
+        output.connect(context.destination);
+        engine = await (await import(url)).start(context, output);
+        const tick = () => { engine?.set(Number(speed.value), boosting); frame = requestAnimationFrame(tick); };
+        tick();
+      },
+      stop: halt,
+      controls: [make("div", { className: "row" }, make("span", { textContent: "Speed" }), speed, boost)],
+    };
+  }
+
+  for (const [number, test] of tests.entries()) {
+    const player = (test.live ? live : test.loop ? loop : file)(test);
+    const listen = ["A", "B"].map((name) => make("button", { textContent: `Play ${name}` }));
+    const halt = () => { player.stop(); press(listen); };
+    listen.forEach((button, index) => (button.onclick = async () => {
+      context ??= new AudioContext({ sampleRate: 48000 });
+      await context.resume();
+      if (stop !== halt) stop();
+      stop = halt;
+      press(listen, button);
+      await player.play(index);
+    }));
+    const choices = [["A", { job: test.versions[0].job, same: false }], ["B", { job: test.versions[1].job, same: false }], ["No difference", { job: null, same: true }]];
+    const vote = choices.map(([name, change]) => make("button", { textContent: name, onclick: () => { press(vote, vote[choices.findIndex((c) => c[0] === name)]); save(test, change); } }));
+    const old = votes[key(test)];
+    press(listen);
+    press(vote, vote[old?.same ? 2 : old?.job ? test.versions.findIndex((version) => version.job === old.job) : -1]);
+    const note = make("textarea", { placeholder: "Why? (optional)", value: old?.note ?? "", onchange: () => save(test, { note: note.value }) });
+    document.querySelector("main").append(
+      make("section", {}, make("h2", { textContent: `${number + 1}. ${test.title}` }), make("p", { textContent: test.text }),
+        make("div", { className: "row" }, make("span", { textContent: "Listen" }), ...listen, make("button", { textContent: "Stop", onclick: halt })),
+        ...player.controls,
+        make("div", { className: "row" }, make("span", { textContent: "Better" }), ...vote), note));
+  }
+  count();
+</script>
+</html>
