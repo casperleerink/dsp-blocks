@@ -10,7 +10,7 @@
   h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 0; }
   p { margin: .4rem 0 1rem; opacity: .75; }
   button, textarea { font: inherit; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; padding: .5rem 1rem; }
-  button { cursor: pointer; } button:focus-visible, textarea:focus-visible { outline: 2px solid var(--on); }
+  button { cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; } button:focus-visible, textarea:focus-visible { outline: 2px solid var(--on); }
   button[aria-pressed="true"] { border-color: var(--on); color: var(--on); box-shadow: inset 0 0 0 1px var(--on); }
   .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .6rem 0; }
   .row > span { min-width: 4.5rem; } input[type="range"] { flex: 1; min-width: 10rem; }
@@ -41,39 +41,27 @@
     fetch("/votes", { method: "POST", body: JSON.stringify(votes) }).catch(() => alert("Not saved: is the server still running?"));
   };
 
+  // Not <audio>: it leaves a gap in a loop, and iPhones ignore its volume.
   function file(test) {
-    const players = test.versions.map(({ url, gain }) => Object.assign(new Audio(url), { preload: "auto", volume: gain, loop: test.loop }));
-    let current = 0;
-    return {
-      play(index) {
-        const at = players[current].ended || players[current].paused ? 0 : players[current].currentTime;
-        players[current].pause();
-        current = index;
-        players[index].currentTime = at < players[index].duration ? at : 0;
-        players[index].play();
-      },
-      stop: () => players.forEach((player) => player.pause()),
-      controls: [],
-    };
-  }
-
-  // A loop has to join exactly, which an <audio> element does not do.
-  function loop(test) {
-    const sounds = test.versions.map(() => null);
-    let source, started = 0;
-    const halt = () => { source?.stop(); source = null; };
+    const sounds = [];
+    const load = (index) => (sounds[index] ??= fetch(test.versions[index].url).then((file) => file.arrayBuffer()).then((data) => context.decodeAudioData(data)));
+    let source, started, latest;
+    const halt = () => { latest = null; source?.stop(); source = null; };
     return {
       async play(index) {
-        sounds[index] ??= await context.decodeAudioData(await (await fetch(test.versions[index].url)).arrayBuffer());
-        const at = source ? context.currentTime - started : 0;
-        halt();
-        source = new AudioBufferSourceNode(context, { buffer: sounds[index], loop: true });
+        const request = (latest = {});
+        const buffer = await load(index);
+        if (latest !== request) return;
+        const played = source ? context.currentTime - started : 0;
+        const at = test.loop ? played % buffer.duration : played < buffer.duration ? played : 0;
+        source?.stop();
+        source = new AudioBufferSourceNode(context, { buffer, loop: test.loop });
         source.connect(new GainNode(context, { gain: test.versions[index].gain })).connect(context.destination);
-        source.start(0, at % sounds[index].duration);
+        source.start(0, at);
         started = context.currentTime - at;
       },
       stop: halt,
-      controls: [make("p", { textContent: "This one loops. Listen past the end once, too." })],
+      controls: test.loop ? [make("p", { textContent: "This one loops. Listen past the end once, too." })] : [],
     };
   }
 
@@ -82,7 +70,7 @@
     const boost = make("button", { textContent: "Hold for boost" });
     let engine, output, frame, boosting = false;
     boost.onpointerdown = () => (boosting = true);
-    addEventListener("pointerup", () => (boosting = false));
+    for (const end of ["pointerup", "pointercancel"]) addEventListener(end, () => (boosting = false));
     const halt = () => { cancelAnimationFrame(frame); engine?.stop(); engine = null; setTimeout((old) => old?.disconnect(), 300, output); };
     return {
       async play(index) {
@@ -100,7 +88,7 @@
   }
 
   for (const [number, test] of tests.entries()) {
-    const player = (test.live ? live : test.loop ? loop : file)(test);
+    const player = (test.live ? live : file)(test);
     const listen = ["A", "B"].map((name) => make("button", { textContent: `Play ${name}` }));
     const halt = () => { player.stop(); press(listen); };
     listen.forEach((button, index) => (button.onclick = async () => {
@@ -109,7 +97,8 @@
       if (stop !== halt) stop();
       stop = halt;
       press(listen, button);
-      await player.play(index);
+      button.textContent = "Loading…";
+      await player.play(index).finally(() => (button.textContent = `Play ${"AB"[index]}`));
     }));
     const choices = [["A", { job: test.versions[0].job, same: false }], ["B", { job: test.versions[1].job, same: false }], ["No difference", { job: null, same: true }]];
     const vote = choices.map(([name, change]) => make("button", { textContent: name, onclick: () => { press(vote, vote[choices.findIndex((c) => c[0] === name)]); save(test, change); } }));
