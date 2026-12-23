@@ -208,13 +208,27 @@ impl Heard {
 
     /// The rows of `voice`, which keeps its pitch after the note.
     fn rows(notes: &[Self], voice: usize, start: usize, rate: u32) -> [[f32; FRAMES]; VOICE_ROWS] {
+        let begun = &notes[..notes.partition_point(|note| note.start < start + FRAMES)];
+        let mut own = Vec::new();
+        for note in begun.iter().rev().filter(|note| note.voice == voice) {
+            own.push(note);
+            if note.start <= start {
+                break;
+            }
+        }
         let mut rows = [[0.0; FRAMES], [440.0; FRAMES], [0.0; FRAMES]];
-        for note in notes.iter().filter(|note| note.voice == voice && note.start < start + FRAMES) {
-            for i in note.start.saturating_sub(start)..FRAMES {
-                let index = start + i - note.start;
-                rows[0][i] = f32::from(u8::from(start + i < note.end));
-                rows[1][i] = note.freq.at(index, rate);
-                rows[2][i] = note.velocity.at(index, rate);
+        for note in own.into_iter().rev() {
+            let from = note.start.saturating_sub(start);
+            let since = start + from - note.start;
+            let [gate, freq, velocity] = rows.each_mut().map(|row| &mut row[from..]);
+            for (i, gate) in gate.iter_mut().enumerate() {
+                *gate = f32::from(u8::from(note.start + since + i < note.end));
+            }
+            for (i, freq) in freq.iter_mut().enumerate() {
+                *freq = note.freq.at(since + i, rate);
+            }
+            for (i, velocity) in velocity.iter_mut().enumerate() {
+                *velocity = note.velocity.at(since + i, rate);
             }
         }
         rows
