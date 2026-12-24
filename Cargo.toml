@@ -3,6 +3,7 @@ name = "dsp-blocks"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/casperleerink/dsp-blocks"
 description = "Audio building blocks for agents: a CLI, and blocks that also run live in a browser"
 
 [[bin]]

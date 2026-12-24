@@ -10,10 +10,9 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 `dsp list` shows the blocks and `dsp info <block>` every setting with its range. Run these first and do not guess names: what is there differs per project.
 
 ```sh
-dsp run harmonizer voice.wav --notes chords.json width=1 -o choir.wav           # an effect that hears notes
-dsp run reverb choir.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
 dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
+dsp run reverb brass.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
 dsp run filter saw.wav cutoff=0:200,4:3000 resonance=0.5 drive=6 -o warm.wav     # an analog ladder, or analog=0: clean
 dsp run compressor pad.wav kick.wav key=1 threshold=-30 -o ducked.wav            # the kick pushes the pad down
