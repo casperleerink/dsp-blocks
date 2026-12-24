@@ -11,7 +11,7 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 
 ```sh
 dsp run harmonizer voice.wav --notes chords.json width=1 -o choir.wav           # an effect that hears notes
-dsp run reverb choir.wav size=0.7 mix=0.3 -o wet.wav                             # an effect
+dsp run reverb choir.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
 dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
@@ -65,4 +65,4 @@ A block from someone else is one `.wasm` file: put it in `./blocks`. It cannot r
 
 ## Live, in a browser
 
-`dsp web public/audio harmonizer reverb` writes those blocks and `dsp-blocks.js`; its first lines show how to use it. The settings you found with `dsp run` sound the same there.
+`dsp web public/audio horn reverb` writes those blocks and `dsp-blocks.js`; its first lines show how to use it. The settings you found with `dsp run` sound the same there.

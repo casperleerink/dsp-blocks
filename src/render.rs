@@ -620,6 +620,49 @@ mod tests {
     }
 
     #[test]
+    fn a_space_starts_at_once_and_rings_as_long_and_as_loud_as_asked() {
+        let reverb = Block::find("reverb").unwrap();
+        let mut hit = Sound::silent(RATE, 1000);
+        for i in 0..1000 {
+            let x = (i as f32 / RATE as f32 * 500.0 * TAU as f32).sin();
+            hit.sides[i / 500][i] = x;
+        }
+        let energy = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>();
+        for (size, decay) in [(5.0, 0.4), (35.0, 2.0), (100.0, 7.0)] {
+            let set = [("size", size), ("decay", decay), ("bass", 1.0), ("mix", 1.0)];
+            let sound =
+                whole(&reverb, RATE, &[hit.clone()], &[], &values(&reverb, &set), None, 9.0)
+                    .unwrap();
+            let [left, right] = &sound.sides;
+            let within = |from: f32, to: f32| {
+                let range = frames(from, RATE).min(left.len())..frames(to, RATE).min(left.len());
+                energy(&left[range.clone()]) + energy(&right[range])
+            };
+            let rest = |from: f32| 10.0 * within(from, 1e3).log10();
+            let rings = 60.0 / (rest(0.2 * decay) - rest(0.6 * decay)) * 0.4 * decay;
+            assert!((rings / decay - 1.0).abs() < 0.12, "{rings} s, not {decay}");
+            let louder = 10.0
+                * (within(0.0, 1e3) / hit.sides.iter().map(|side| energy(side)).sum::<f32>())
+                    .log10();
+            assert!(louder.abs() < 2.0, "{louder} dB louder at {size} m");
+            let ideal = 1.0 - 10f32.powf(-6.0 * 0.1 / decay);
+            let early = within(0.0, 0.1) / within(0.0, 1e3);
+            assert!(early > ideal / 3.0, "a gap at {size} m: {early} of {ideal}");
+            let alike = left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
+            assert!(alike.abs() < 0.2 * (energy(left) * energy(right)).sqrt());
+        }
+
+        let mut click = Sound::silent(RATE, FRAMES);
+        click.sides[0][0] = 1.0;
+        let highs = [2500.0, 5000.0, 9000.0, 18000.0].map(|damp| {
+            let set = values(&reverb, &[("damp", damp), ("mix", 1.0)]);
+            let sound = whole(&reverb, RATE, &[click.clone()], &[], &set, None, 3.0).unwrap();
+            sound.sides[0].windows(2).map(|x| (x[1] - x[0]).powi(2)).sum::<f32>()
+        });
+        assert!(highs.is_sorted_by(|a, b| a < b), "a higher `damp` is not brighter: {highs:?}");
+    }
+
+    #[test]
     fn a_new_block_builds_and_plays_in_both_languages() {
         for (name, template) in [
             ("tone.rs", include_str!("../templates/block.rs")),
