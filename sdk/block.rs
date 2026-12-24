@@ -386,6 +386,110 @@ impl Default for Oversampled {
     }
 }
 
+/// The transform of real sounds of `size` samples, a power of two. A spectrum is `size + 2` long: the
+/// real parts, then the imaginary parts.
+pub struct Fft {
+    half: usize,
+    /// The cosine and sine of each part of a turn.
+    turns: Vec<(f32, f32)>,
+    now: [Vec<f32>; 2],
+    next: [Vec<f32>; 2],
+}
+
+impl Fft {
+    pub fn new(size: usize) -> Self {
+        let turn = |i| std::f64::consts::TAU * i as f64 / size as f64;
+        let half = size / 2;
+        Self {
+            half,
+            turns: (0..=half).map(|i| (turn(i).cos() as f32, turn(i).sin() as f32)).collect(),
+            now: [vec![0.0; half], vec![0.0; half]],
+            next: [vec![0.0; half], vec![0.0; half]],
+        }
+    }
+
+    /// The spectrum of two halves of a sound, one after the other.
+    pub fn forward(&mut self, sound: [&[f32]; 2], spectrum: &mut [f32]) {
+        let half = self.half;
+        for (part, sound) in sound.iter().enumerate() {
+            for (i, pair) in sound.as_chunks::<2>().0.iter().enumerate() {
+                self.now[0][part * half / 2 + i] = pair[0];
+                self.now[1][part * half / 2 + i] = pair[1];
+            }
+        }
+        self.run();
+        let (re, im) = spectrum.split_at_mut(half + 1);
+        for k in 0..=half {
+            let (a, b) = (k % half, (half - k) % half);
+            let even = [self.now[0][a] + self.now[0][b], self.now[1][a] - self.now[1][b]];
+            let odd = [self.now[1][a] + self.now[1][b], self.now[0][b] - self.now[0][a]];
+            let (cos, sin) = self.turns[k];
+            re[k] = 0.5 * (even[0] + cos * odd[0] + sin * odd[1]);
+            im[k] = 0.5 * (even[1] + cos * odd[1] - sin * odd[0]);
+        }
+    }
+
+    /// The sound of a spectrum, or as much of the end of it as fits in `sound`.
+    pub fn inverse(&mut self, spectrum: &[f32], sound: &mut [f32]) {
+        let half = self.half;
+        let (re, im) = spectrum.split_at(half + 1);
+        let scale = 0.5 / half as f32;
+        for k in 0..half {
+            let other = half - k;
+            let even = [re[k] + re[other], im[k] - im[other]];
+            let odd = [re[k] - re[other], im[k] + im[other]];
+            let (cos, sin) = self.turns[k];
+            let turned = [cos * odd[0] - sin * odd[1], cos * odd[1] + sin * odd[0]];
+            self.now[0][k] = (even[0] - turned[1]) * scale;
+            // The other way around, so that the same transform goes back.
+            self.now[1][k] = -(even[1] + turned[0]) * scale;
+        }
+        self.run();
+        let start = half - sound.len() / 2;
+        for (i, pair) in sound.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = [self.now[0][start + i], -self.now[1][start + i]];
+        }
+    }
+
+    /// Transforms `now`, by Stockham.
+    fn run(&mut self) {
+        let (mut groups, mut width) = (self.half / 2, 1);
+        while groups > 0 {
+            let [re, im] = &self.now;
+            let [next_re, next_im] = &mut self.next;
+            let (re, im) = (re.split_at(self.half / 2), im.split_at(self.half / 2));
+            for group in 0..groups {
+                let (cos, sin) = self.turns[group * width * 2];
+                let from = group * width..(group + 1) * width;
+                let to = group * width * 2..(group + 1) * width * 2;
+                let (sum_re, turn_re) = next_re[to.clone()].split_at_mut(width);
+                let (sum_im, turn_im) = next_im[to].split_at_mut(width);
+                let (a_re, b_re) = (&re.0[from.clone()], &re.1[from.clone()]);
+                let (a_im, b_im) = (&im.0[from.clone()], &im.1[from]);
+                for i in 0..width {
+                    let (apart_re, apart_im) = (a_re[i] - b_re[i], a_im[i] - b_im[i]);
+                    sum_re[i] = a_re[i] + b_re[i];
+                    sum_im[i] = a_im[i] + b_im[i];
+                    turn_re[i] = apart_re * cos + apart_im * sin;
+                    turn_im[i] = apart_im * cos - apart_re * sin;
+                }
+            }
+            std::mem::swap(&mut self.now, &mut self.next);
+            groups /= 2;
+            width *= 2;
+        }
+    }
+}
+
+/// Adds the product of two spectra, each the real parts and the imaginary parts.
+pub fn multiply_add([re, im]: [&mut [f32]; 2], a: [&[f32]; 2], b: [&[f32]; 2], sign: f32) {
+    let (a, b) = (a[0].iter().zip(a[1]), b[0].iter().zip(b[1]));
+    for (((re, im), (a_re, a_im)), (b_re, b_im)) in re.iter_mut().zip(im).zip(a).zip(b) {
+        *re += sign * (a_re * b_re - a_im * b_im);
+        *im += sign * (a_re * b_im + a_im * b_re);
+    }
+}
+
 /// The sum of the products, four at a time.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let (fours, rest) = a.as_chunks::<4>();
