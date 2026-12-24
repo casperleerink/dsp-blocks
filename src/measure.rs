@@ -93,7 +93,8 @@ fn rise(moments: &[f64]) -> Option<(usize, f64)> {
     let loudest = level_most(moments);
     (PART..moments.len().saturating_sub(PART))
         .map(|at| (level(&moments[at - PART..at]), at, level(&moments[at..at + PART])))
-        .filter(|(_, _, after)| *after > loudest - 3.0)
+        // From nothing is a start, not a rise.
+        .filter(|(before, _, after)| *after > loudest - 3.0 && *before > loudest - 40.0)
         .map(|(before, at, after)| (at, after - before))
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
@@ -134,6 +135,7 @@ fn fall(moments: &[f64]) -> Option<(usize, f64)> {
                 && level_most(&moments[at + 5..(at + 65).min(moments.len())]) < before - 1.0
         })
         .map(|at| (at, level(&moments[at - 5..at]) - level(&moments[at + 5..at + 10])))
+        .map(|(at, db)| (at, db.min(40.0)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
