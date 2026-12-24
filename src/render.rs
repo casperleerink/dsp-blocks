@@ -588,7 +588,9 @@ mod tests {
                 * (within(0.0, 1e3) / hit.sides.iter().map(|side| energy(side)).sum::<f32>())
                     .log10();
             assert!(louder.abs() < 2.0, "{louder} dB louder at {size} m");
-            assert!(within(0.0, 0.06) > 0.03 * within(0.0, 1e3), "a gap at {size} m");
+            let ideal = 1.0 - 10f32.powf(-6.0 * 0.1 / decay);
+            let early = within(0.0, 0.1) / within(0.0, 1e3);
+            assert!(early > ideal / 3.0, "a gap at {size} m: {early} of {ideal}");
             let alike = left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
             assert!(alike.abs() < 0.2 * (energy(left) * energy(right)).sqrt());
         }

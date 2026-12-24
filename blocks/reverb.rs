@@ -391,12 +391,12 @@ impl Reverb {
         self.round.write(&back);
 
         // As much energy as came in, however long it rings.
-        let level = 1.0 / (0.4 + 2.0 * left / (1.0 - left)).sqrt();
+        let level = 1.0 / (0.55 + 2.0 * left / (1.0 - left)).sqrt();
         let was = self.level.replace(level).unwrap_or(level);
         for side in 0..2 {
             let mut wet = [0.0; FRAMES];
             for path in 0..PATHS {
-                let near = if path * 2 / PATHS == side { 0.6 } else { 0.3 };
+                let near = if path * 2 / PATHS == side { 0.7 } else { 0.35 };
                 let early = near * (1.25 - 0.6 * self.first.times[path]);
                 let ear = self.ears[side][path];
                 for i in 0..FRAMES {
