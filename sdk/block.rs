@@ -148,10 +148,11 @@ impl Delay {
         self.samples[self.at] = x;
     }
 
-    /// What was written `samples` writes ago, 1 being the last. At least 2.
+    /// What was written `samples` writes ago, 1 being the last. At least 1.
     pub fn read(&self, samples: f32) -> f32 {
-        let samples = samples.clamp(2.0, (self.samples.len() - 4) as f32);
-        let whole = samples as usize;
+        let samples = samples.clamp(1.0, (self.samples.len() - 4) as f32);
+        // The curve goes through one sample after, so just after the last it is the same as before.
+        let whole = (samples as usize).max(2);
         let t = samples - whole as f32;
         let mask = self.samples.len() - 1;
         let ago = |n: usize| self.samples[(self.at + 1 + self.samples.len() - n) & mask];

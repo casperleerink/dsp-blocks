@@ -549,6 +549,39 @@ mod tests {
         }
     }
 
+    /// Seconds of noise that dies, different on both sides.
+    fn echo(seconds: f32) -> Sound {
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed as i32 as f32 / i32::MAX as f32
+        };
+        let sides = [(); 2].map(|()| {
+            (0..frames(seconds, RATE))
+                .map(|i| noise() * (-4.0 * i as f32 / RATE as f32 / seconds).exp())
+                .collect()
+        });
+        Sound { rate: RATE, sides }
+    }
+
+    #[test]
+    fn convolution_is_exact_and_not_late_even_while_the_response_comes_in() {
+        let block = Block::find("convolution").unwrap();
+        let response = echo(0.7);
+        let [dry, _] = echo(0.5).sides;
+        let sound = Sound { rate: RATE, sides: [dry.clone(), dry.clone()] };
+        let set = values(&block, &[("mix", 1.0), ("movement", 0.0)]);
+        let wet = whole(&block, RATE, &[sound, response.clone()], &[], &set, None, 5.0).unwrap();
+        for at in (0..wet.len()).step_by(331) {
+            for (wet, response) in wet.sides.iter().zip(&response.sides) {
+                let sum: f64 = (0..dry.len().min(at + 1))
+                    .filter_map(|i| Some(f64::from(dry[i]) * f64::from(*response.get(at - i)?)))
+                    .sum();
+                assert!((sum - f64::from(wet[at])).abs() < 1e-4, "{sum} is {} at {at}", wet[at]);
+            }
+        }
+    }
+
     #[test]
     fn a_drum_rings_and_never_hits_the_same_way_twice() {
         let drum = Block::find("drum").unwrap();

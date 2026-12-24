@@ -1,5 +1,6 @@
 //! A stereo sound in memory, and its WAV file.
 
+use std::f64::consts::PI;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -48,6 +49,37 @@ impl Sound {
                 *x += y * gain;
             }
         }
+    }
+
+    /// The same sound with another number of samples per second.
+    pub fn at_rate(self, rate: u32) -> Self {
+        if self.rate == rate {
+            return self;
+        }
+        const REACH: f64 = 32.0;
+        let step = f64::from(self.rate) / f64::from(rate);
+        // Going down, what does not fit under the new rate has to go.
+        let cut = (1.0 / step).min(1.0) * 0.97;
+        let length = (self.len() as f64 / step).ceil() as usize;
+        let sides = self.sides.map(|side| {
+            (0..length)
+                .map(|i| {
+                    let at = i as f64 * step;
+                    let from = (at - REACH / cut).ceil().max(0.0) as usize;
+                    let to = ((at + REACH / cut) as usize + 1).min(side.len());
+                    (from..to)
+                        .map(|from| {
+                            let away = (from as f64 - at) * cut;
+                            let wave =
+                                if away == 0.0 { 1.0 } else { (PI * away).sin() / (PI * away) };
+                            let window = 0.5 + 0.5 * (PI * away / REACH).cos();
+                            f64::from(side[from]) * wave * window * cut
+                        })
+                        .sum::<f64>() as f32
+                })
+                .collect()
+        });
+        Self { rate, sides }
     }
 
     pub fn read(path: &Path) -> Result<Self> {
