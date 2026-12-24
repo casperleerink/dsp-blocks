@@ -12,6 +12,7 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 ```sh
 dsp run harmonizer voice.wav --notes chords.json width=1 -o choir.wav           # an effect that hears notes
 dsp run reverb choir.wav size=0.7 mix=0.3 -o wet.wav                             # an effect
+dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
 dsp run compressor pad.wav kick.wav key=1 threshold=-30 -o ducked.wav            # the kick pushes the pad down
 dsp run reverb hit.wav mix=0:0,2:1 -o away.wav                                   # a setting that moves: seconds:value
 dsp mix kick.wav wet.wav@0:-4 vocal.wav@8.5:-2 -o mix.wav                        # file@seconds:dB
@@ -38,7 +39,8 @@ After each part and after the mix, run `dsp measure` and look at the `--image`. 
 
 - No part is SILENT, and none clips.
 - The balance. One part should own the sub and bass. When two parts are strong in the same band, turn one down there, or move it an octave.
-- The level over time. It should follow the form you meant: a build that does not rise is not a build.
+- Contrast. `dsp mix` says how much the biggest moment rises, and how many parts already play before it. A rise of 3 dB is not felt, 8 to 10 is. Do not add parts to the big moment: take them out of what comes before, down to one or two.
+- The end. A `fastest fall` of 10 dB or more in a second sounds cut off. Let the last sound ring, with nothing new after it.
 - Loudness. Compare two versions at the same loudness, as the louder one always seems better.
 
 ## A block of your own

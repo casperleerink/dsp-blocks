@@ -519,7 +519,11 @@ mod tests {
                             .collect();
                         // It fails by itself on a value that is not a number.
                         let inputs = vec![loud(); block.description.inputs];
-                        let sound = whole(&block, RATE, &inputs, &[], &ends, None, 5.0).unwrap();
+                        let notes = match block.description.voices {
+                            0 => vec![],
+                            _ => Note::score(r#"[{"at": 0, "length": 1, "freq": 20}, {"at": 0.2, "length": 1, "freq": 12000}]"#, 1.0).unwrap(),
+                        };
+                        let sound = whole(&block, RATE, &inputs, &notes, &ends, None, 5.0).unwrap();
                         let peak = sound.peak();
                         assert!(peak < 1000.0, "{} runs away to {peak}", block.name);
                     }
@@ -543,6 +547,19 @@ mod tests {
         for (a, b) in quiet.sides.iter().flatten().zip(sound.sides.iter().flatten()) {
             assert!((a - b).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_drum_rings_and_never_hits_the_same_way_twice() {
+        let drum = Block::find("drum").unwrap();
+        let score = r#"[{"at": 0, "length": 0.1, "freq": 70, "velocity": 0.9}, {"at": 6, "length": 0.1, "freq": 70, "velocity": 0.9}]"#;
+        let notes = Note::score(score, 1.0).unwrap();
+        let sound = whole(&drum, RATE, &[], &notes, &values(&drum, &[]), None, 20.0).unwrap();
+        let left = |from: f32, to: f32| &sound.sides[0][frames(from, RATE)..frames(to, RATE)];
+        let energy = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>();
+        assert!(energy(left(0.1, 0.6)) > 0.4 * energy(left(0.0, 0.1)), "a slap, not a boom");
+        let apart: Vec<_> = left(0.0, 1.0).iter().zip(left(6.0, 7.0)).map(|(a, b)| a - b).collect();
+        assert!(energy(&apart) > 0.1 * energy(left(0.0, 1.0)));
     }
 
     #[test]

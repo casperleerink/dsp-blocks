@@ -129,12 +129,7 @@ function worklet({ name, inputs, params, quiet }) {
       }
 
       process(sounds, [output], values) {
-        const { memory, process } = this.block;
-        // A block that grew its memory left the old view empty.
-        if (this.rows?.buffer !== memory.buffer) {
-          this.rows = new Float32Array(memory.buffer, this.at, (inputs * 2 + 2 + params.length) * FRAMES);
-        }
-        const rows = this.rows;
+        const rows = this.view();
         for (let input = 0; input < inputs; input++) {
           for (let side = 0; side < 2; side++) {
             const start = (input * 2 + side) * FRAMES;
@@ -150,11 +145,20 @@ function worklet({ name, inputs, params, quiet }) {
           else rows.set(value, row);
           row += FRAMES;
         }
-        process();
+        this.block.process();
         const made = inputs * 2 * FRAMES;
-        output[0].set(rows.subarray(made, made + FRAMES));
-        output[1].set(rows.subarray(made + FRAMES, made + 2 * FRAMES));
+        output[0].set(this.view().subarray(made, made + FRAMES));
+        output[1].set(this.view().subarray(made + FRAMES, made + 2 * FRAMES));
         return !this.once || !this.over(output, values.gate);
+      }
+
+      /** The rows of the block. One that grows its memory leaves the old view empty. */
+      view() {
+        const { buffer } = this.block.memory;
+        if (this.rows?.buffer !== buffer) {
+          this.rows = new Float32Array(buffer, this.at, (inputs * 2 + 2 + params.length) * FRAMES);
+        }
+        return this.rows;
       }
 
       over(output, gate) {

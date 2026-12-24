@@ -242,6 +242,7 @@ fn save(sound: &Sound, out: &Path) -> Result<()> {
 
 fn mix(sounds: &[String], out: &Path) -> Result<()> {
     let mut whole: Option<Sound> = None;
+    let mut parts = Vec::new();
     for text in sounds {
         let (path, place) = text.rsplit_once('@').unwrap_or((text, "0"));
         let (at, db) = place.split_once(':').unwrap_or((place, "0"));
@@ -253,9 +254,15 @@ fn mix(sounds: &[String], out: &Path) -> Result<()> {
         let sound = Sound::read(Path::new(path))?;
         let whole = whole.get_or_insert_with(|| Sound::silent(sound.rate, 0));
         ensure!(whole.rate == sound.rate, "{path} is at {} Hz, not {}", sound.rate, whole.rate);
-        whole.add(&sound, (at * sound.rate as f32).round() as usize, 10f32.powf(db / 20.0));
+        let mut part = Sound::silent(sound.rate, 0);
+        part.add(&sound, (at * sound.rate as f32).round() as usize, 10f32.powf(db / 20.0));
+        whole.add(&part, 0, 1.0);
+        parts.push(part);
     }
-    save(&whole.context("no sounds")?, out)
+    let whole = whole.context("no sounds")?;
+    save(&whole, out)?;
+    print!("{}", measure::arrangement(&whole, &parts));
+    Ok(())
 }
 
 fn new(source: &Path) -> Result<()> {

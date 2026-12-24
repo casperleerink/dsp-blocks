@@ -73,6 +73,70 @@ fn weigh(side: &[f32], rate: f64) -> Vec<f64> {
     biquad([scale, -2.0 * scale, scale], [scale, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k], shelf)
 }
 
+/// How loud a sound is in each tenth of a second, as energy.
+fn moments(sound: &Sound) -> Vec<f64> {
+    let weighted = sound.sides.each_ref().map(|side| weigh(side, f64::from(sound.rate)));
+    let hop = sound.rate as usize / 10;
+    let energy = |side: &[f64]| side.iter().map(|x| x * x).sum::<f64>() / hop as f64;
+    (weighted[0].chunks(hop).zip(weighted[1].chunks(hop)))
+        .map(|(left, right)| energy(left) + energy(right))
+        .collect()
+}
+
+/// The level of some moments together, in dB.
+fn level(moments: &[f64]) -> f64 {
+    10.0 * (moments.iter().sum::<f64>() / moments.len().max(1) as f64).max(1e-12).log10()
+}
+
+/// The moment a sound rises the most into its loudest level, and by how many dB.
+fn rise(moments: &[f64]) -> Option<(usize, f64)> {
+    let loudest = level_most(moments);
+    (PART..moments.len().saturating_sub(PART))
+        .map(|at| (level(&moments[at - PART..at]), at, level(&moments[at..at + PART])))
+        .filter(|(_, _, after)| *after > loudest - 3.0)
+        .map(|(before, at, after)| (at, after - before))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// The level of its loudest part, in dB.
+fn level_most(moments: &[f64]) -> f64 {
+    moments.windows(PART).map(level).fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// 4 s, in moments.
+const PART: usize = 40;
+
+/// How many parts of a mix are left out before its big moment. A rise needs room.
+pub fn arrangement(whole: &Sound, parts: &[Sound]) -> String {
+    let whole = moments(whole);
+    let parts: Vec<_> = parts.iter().map(moments).collect();
+    let heard = |part: &[f64], from: usize, to: usize| {
+        let range = |all: &[f64]| level(all.get(from..to.min(all.len())).unwrap_or_default());
+        range(part) > range(&whole) - 25.0
+    };
+    let Some((at, db)) = rise(&whole) else { return String::new() };
+    let playing = |from: usize| parts.iter().filter(|part| heard(part, from, from + PART)).count();
+    format!(
+        "  biggest rise {db:+.0} dB at {:.1} s: {} of {} parts play before it, {} after\n",
+        at as f32 / 10.0,
+        playing(at - PART),
+        parts.len(),
+        playing(at)
+    )
+}
+
+/// Where it falls the fastest and nothing louder follows, and by how many dB in a second.
+fn fall(moments: &[f64]) -> Option<(usize, f64)> {
+    (10..moments.len().saturating_sub(PART))
+        .filter(|&at| {
+            let before = level(&moments[at - 10..at]);
+            before > level_most(moments) - 25.0
+                && level_most(&moments[at + 5..(at + 65).min(moments.len())]) < before - 1.0
+        })
+        .map(|at| (at, level(&moments[at - 5..at]) - level(&moments[at + 5..at + 10])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The power of each frequency, of `columns` moments spread over a sound.
 fn spectra(sound: &Sound, columns: usize) -> Vec<Vec<f32>> {
     let fft = RealFftPlanner::<f32>::new().plan_fft_forward(SIZE);
@@ -157,6 +221,13 @@ pub fn report(name: &str, sound: &Sound) -> String {
         start.unwrap_or(0) as f32 / rate,
         sound.end(1e-3) as f32 / rate
     );
+    let moments = moments(sound);
+    if let Some((at, db)) = rise(&moments) {
+        text += &format!("  biggest rise {db:+.0} dB at {:.1} s\n", at as f32 / 10.0);
+    }
+    if let Some((at, db)) = fall(&moments) {
+        text += &format!("  fastest fall {:.0} dB in a second at {:.1} s\n", -db, at as f32 / 10.0);
+    }
     text
 }
 
@@ -237,4 +308,35 @@ fn heat(level: f32) -> [u8; 3] {
     std::array::from_fn(|i| {
         (STOPS[whole][i] + (STOPS[whole + 1][i] - STOPS[whole][i]) * (at - whole as f32)) as u8
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seconds of a tone at each level.
+    fn tone(levels: &[(f32, f32)]) -> Sound {
+        let rate = 48000;
+        let side: Vec<f32> = (levels.iter())
+            .flat_map(|&(seconds, level)| vec![level; (seconds * rate as f32) as usize])
+            .enumerate()
+            .map(|(i, level)| level * (i as f32 * 0.05).sin())
+            .collect();
+        Sound { rate, sides: [side.clone(), side] }
+    }
+
+    #[test]
+    fn a_rise_and_a_cut_are_found_but_not_a_fade_in_or_a_hole_before_something_big() {
+        let song = tone(&[(5.0, 0.002), (10.0, 0.1), (2.0, 0.001), (8.0, 0.4), (6.0, 0.02)]);
+        let moments = moments(&song);
+        let (at, db) = rise(&moments).unwrap();
+        assert_eq!(at, 170);
+        assert!((14.0..16.0).contains(&db), "{db}");
+        let (at, db) = fall(&moments).unwrap();
+        assert!((248..=252).contains(&at), "{at}");
+        assert!((25.0..27.0).contains(&db), "{db}");
+
+        let all = [tone(&[(31.0, 0.05)]), tone(&[(17.0, 0.0), (8.0, 0.4)])];
+        assert!(arrangement(&song, &all).contains("1 of 2 parts play before it, 2 after"));
+    }
 }
