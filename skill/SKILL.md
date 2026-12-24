@@ -11,8 +11,10 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 
 ```sh
 dsp run harmonizer voice.wav --notes chords.json width=1 -o choir.wav           # an effect that hears notes
-dsp run reverb choir.wav size=0.7 mix=0.3 -o wet.wav                             # an effect
+dsp run reverb choir.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
+dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
+dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
 dsp run compressor pad.wav kick.wav key=1 threshold=-30 -o ducked.wav            # the kick pushes the pad down
 dsp run reverb hit.wav mix=0:0,2:1 -o away.wav                                   # a setting that moves: seconds:value
 dsp mix kick.wav wet.wav@0:-4 vocal.wav@8.5:-2 -o mix.wav                        # file@seconds:dB
@@ -31,7 +33,14 @@ Write a script that makes the notes, not the JSON by hand:
  {"at": 1, "length": 0.5, "freq": [[0, 110], [0.1, 131]]}]
 ```
 
-`at` and `length` are seconds, or beats with `--bpm`. A list of `[seconds, value]` moves a value from the start of the note, here a slide.
+`at` and `length` are seconds, or beats with `--bpm`. A list of `[seconds, value]` moves a value from the start of the note, here a slide. A note can set any setting of its block the same way, for itself only.
+
+A syllable for `throat`, here "bao" that swells and closes. Vary the vowels, lengths and pushes: the same syllable twice sounds like a machine.
+
+```json
+{"at": 0, "length": 1.5, "note": "D2", "velocity": [[0, 0.6], [0.6, 0.9], [1.5, 0.4]],
+ "vowel": [[0, 2], [1.2, 1]], "mouth": [[0, -1], [0.05, -1], [0.08, 1], [1.43, 1], [1.5, 0.35]]}
+```
 
 ## You cannot hear it, so measure it
 
@@ -82,4 +91,4 @@ A block from someone else is one `.wasm` file: put it in `./blocks`. It cannot r
 
 ## Live, in a browser
 
-`dsp web public/audio harmonizer reverb` writes those blocks and `dsp-blocks.js`; its first lines show how to use it. The settings you found with `dsp run` sound the same there.
+`dsp web public/audio horn reverb` writes those blocks and `dsp-blocks.js`; its first lines show how to use it. The settings you found with `dsp run` sound the same there.

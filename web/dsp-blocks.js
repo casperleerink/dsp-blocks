@@ -3,19 +3,22 @@
 //
 //   import { loadBlock } from "./dsp-blocks.js";
 //   const context = new AudioContext(); // after a click: browsers block sound before one
+//   const tone = await loadBlock(context, "tone.wasm");
 //   const horn = await loadBlock(context, "horn.wasm");
 //   const reverb = await loadBlock(context, "reverb.wasm");
 //
-//   const space = reverb.node({ size: 0.8 });
+//   const space = reverb.node({ size: 60, decay: 4 });
 //   space.connect(context.destination);
 //   space.parameters.get("mix").linearRampToValueAtTime(0.6, context.currentTime + 2);
 //
 //   // One note or hit, which cleans up after itself.
-//   horn.play({ freq: 440, length: 0.2 }).connect(space);
+//   tone.play({ freq: 440, length: 0.2 }).connect(space);
 //
 //   // A block with `voices` is one node that hears all notes.
-//   const choir = harmonizer.node();
-//   choir.note({ at: context.currentTime + 1, length: 2, freq: 220, velocity: 0.8 });
+//   const brass = horn.node({ players: 6 });
+//   brass.connect(space);
+//   // Any setting can move within the note: [[seconds, value], ...] from its start.
+//   brass.note({ at: context.currentTime + 1, length: 2, freq: [[0, 220], [0.1, 247]], velocity: 0.8 });
 //
 //   // A sound that goes in from the first moment, here an impulse response as input 1.
 //   const wav = await fetch("hall.wav").then((response) => response.arrayBuffer());
@@ -50,7 +53,7 @@ export async function loadBlock(context, url) {
       parameterData: settings,
       processorOptions: { wasm, once, sounds: Object.entries(sounds).map(sides) },
     });
-    if (voices > 0) made.note = player(context, made, voices);
+    if (voices > 0) made.note = player(context, made, voices, settings);
     return made;
   };
 
@@ -73,9 +76,18 @@ function sides([input, buffer]) {
 }
 
 /** Gives each note the voice that has been free for longest, or takes the one that ends first. */
-function player(context, node, voices) {
+function player(context, node, voices, settings) {
   const free = Array(voices).fill(-Infinity);
-  return ({ at = context.currentTime, length = 0.2, freq, velocity = 0.8 }) => {
+  const set = (name, value, start) => {
+    const param = node.parameters.get(name);
+    if (!param) throw new Error(`no setting ${name}`);
+    if (typeof value === "number") return param.setValueAtTime(value, start);
+    param.setValueAtTime(value[0][1], start);
+    for (const [seconds, to] of value) param.linearRampToValueAtTime(to, start + seconds);
+  };
+  // What notes have set, which goes back once a note does not set it.
+  const own = new Set();
+  return ({ at = context.currentTime, length = 0.2, freq, velocity = 0.8, ...more }) => {
     const voice = free.indexOf(Math.min(...free)) + 1;
     const param = (name) => node.parameters.get(`${name}${voice}`);
     let start = Math.max(at, context.currentTime);
@@ -84,8 +96,16 @@ function player(context, node, voices) {
       param("gate").cancelScheduledValues(start).setValueAtTime(0, start);
       start += 2 / context.sampleRate;
     }
-    param("freq").setValueAtTime(freq, start);
-    param("velocity").setValueAtTime(velocity, start);
+    param("freq").cancelScheduledValues(start);
+    param("velocity").cancelScheduledValues(start);
+    set(`freq${voice}`, freq, start);
+    set(`velocity${voice}`, velocity, start);
+    for (const name of new Set([...own, ...Object.keys(more)])) {
+      const setting = node.parameters.get(name);
+      setting?.cancelAndHoldAtTime?.(start) ?? setting?.cancelScheduledValues(start);
+      set(name, more[name] ?? settings[name] ?? setting.defaultValue, start);
+      own.add(name);
+    }
     param("gate").setValueAtTime(1, start).setValueAtTime(0, start + length);
     free[voice - 1] = start + length;
   };

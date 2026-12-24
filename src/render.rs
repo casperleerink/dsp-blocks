@@ -21,7 +21,7 @@ const NOTE_REST: f32 = 0.25;
 const WHOLE_REST: f32 = 4.1;
 
 /// What a setting is over time.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Fixed(f32),
     /// Seconds and values, with straight lines between them.
@@ -151,11 +151,15 @@ impl Note {
     }
 
     /// This note for a block that hears all notes. The voice comes later.
-    fn heard(&self, rate: u32) -> Result<Heard> {
+    fn heard(&self, block: &Block, rate: u32) -> Result<Heard> {
         let settings = self.settings()?;
-        if let Some(name) = settings.keys().find(|name| !["freq", "velocity"].contains(&&***name)) {
-            bail!("`{name}`: a note of this block has only a pitch and a `velocity`");
-        }
+        let own = (settings.iter())
+            .filter(|(name, _)| !["freq", "velocity"].contains(&name.as_str()))
+            .map(|(name, json)| {
+                let index = param(block, name)?;
+                Ok((index, Value::json(json, &block.description.params[index])?))
+            })
+            .collect::<Result<_>>()?;
         let value = |name: &str, min, max, unit: &str| {
             let param = Param {
                 name: name.into(),
@@ -174,6 +178,7 @@ impl Note {
             end: start + frames(self.length, rate).max(1),
             freq: value("freq", 5.0, 20000.0, "Hz")?.context("give it a `note` or a `freq`")?,
             velocity: value("velocity", 0.0, 1.0, "ratio")?.unwrap_or(Value::Fixed(0.8)),
+            own,
         })
     }
 }
@@ -185,15 +190,25 @@ struct Heard {
     end: usize,
     freq: Value,
     velocity: Value,
+    /// Settings of the block that this note sets, until the next note starts.
+    own: Vec<(usize, Value)>,
 }
 
 impl Heard {
     /// Gives every note the voice that has been free for longest, so the last note can ring out.
-    fn all(notes: &[Note], voices: usize, rate: u32) -> Result<Vec<Self>> {
+    fn all(notes: &[Note], block: &Block, rate: u32) -> Result<Vec<Self>> {
+        let voices = block.description.voices;
         let mut heard = (notes.iter().enumerate())
-            .map(|(i, note)| note.heard(rate).with_context(|| format!("note {}", i + 1)))
+            .map(|(i, note)| note.heard(block, rate).with_context(|| format!("note {}", i + 1)))
             .collect::<Result<Vec<_>>>()?;
         heard.sort_by_key(|note| note.start);
+        for pair in heard.windows(2).filter(|pair| pair[0].start == pair[1].start) {
+            ensure!(
+                pair[0].own == pair[1].own,
+                "notes that start together at {:.2} s have other settings: put them in two runs",
+                pair[0].start as f32 / rate as f32
+            );
+        }
         let mut free = vec![None; voices];
         for note in &mut heard {
             // A voice needs a sample of rest to hear that the next note is a new one.
@@ -207,6 +222,27 @@ impl Heard {
             free[note.voice] = Some(note.end);
         }
         Ok(heard)
+    }
+
+    /// The values of a setting that notes set, or `None` if none does.
+    fn setting(
+        notes: &[Self],
+        param: usize,
+        shared: impl Fn(usize) -> f32,
+        start: usize,
+        rate: u32,
+    ) -> Option<[f32; FRAMES]> {
+        notes.iter().any(|note| note.own.iter().any(|(index, _)| *index == param)).then(|| {
+            from_fn(|i| {
+                let now = start + i;
+                let last = notes[..notes.partition_point(|note| note.start <= now)].last();
+                last.and_then(|note| {
+                    let own = note.own.iter().find(|(index, _)| *index == param);
+                    own.map(|(_, value)| value.at(now - note.start, rate))
+                })
+                .unwrap_or_else(|| shared(now))
+            })
+        })
     }
 
     /// The rows of `voice`, which keeps its pitch after the note.
@@ -321,6 +357,12 @@ fn run(
             }
         }
         for (param, value) in values.iter().enumerate() {
+            let default = block.description.params[param].default;
+            let shared = |now| value.as_ref().map_or(default, |value| value.at(now, rate));
+            if let Some(row) = Heard::setting(notes, param, shared, start, rate) {
+                running.set_param(param, &row);
+                continue;
+            }
             match value {
                 None => {}
                 Some(Value::Fixed(_)) if start > 0 => {}
@@ -400,7 +442,7 @@ pub fn whole(
     seconds: Option<f32>,
     tail: f32,
 ) -> Result<Sound> {
-    let notes = Heard::all(notes, block.description.voices, rate)?;
+    let notes = Heard::all(notes, block, rate)?;
     let ends = inputs.iter().map(Sound::len).chain(notes.iter().map(|note| note.end));
     let length = match seconds {
         Some(seconds) => Length::Exact(frames(seconds, rate)),
@@ -639,6 +681,64 @@ mod tests {
         assert!(energy(left(0.1, 0.6)) > 0.4 * energy(left(0.0, 0.1)), "a slap, not a boom");
         let apart: Vec<_> = left(0.0, 1.0).iter().zip(left(6.0, 7.0)).map(|(a, b)| a - b).collect();
         assert!(energy(&apart) > 0.1 * energy(left(0.0, 1.0)));
+    }
+
+    #[test]
+    fn a_note_moves_a_setting_for_itself_only() {
+        let throat = Block::find("throat").unwrap();
+        let score = r#"[{"at": 0, "length": 1, "freq": 73, "mouth": [[0, -1], [0.5, -1], [0.6, 1]]}, {"at": 2, "length": 1, "freq": 73}]"#;
+        let notes = Note::score(score, 1.0).unwrap();
+        let set = values(&throat, &[("singers", 1.0), ("mouth", -1.0)]);
+        let sound = whole(&throat, RATE, &[], &notes, &set, None, 1.0).unwrap();
+        let peak = |from: f32, to: f32| {
+            let range = frames(from, RATE)..frames(to, RATE);
+            sound.sides[0][range].iter().fold(0.0_f32, |most, x| most.max(x.abs()))
+        };
+        assert!(peak(0.7, 1.0) > 0.05);
+        assert_eq!((peak(0.0, 0.5), peak(2.0, 3.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_space_starts_at_once_and_rings_as_long_and_as_loud_as_asked() {
+        let reverb = Block::find("reverb").unwrap();
+        let mut hit = Sound::silent(RATE, 1000);
+        for i in 0..1000 {
+            let x = (i as f32 / RATE as f32 * 500.0 * TAU as f32).sin();
+            hit.sides[i / 500][i] = x;
+        }
+        let energy = |x: &[f32]| x.iter().map(|x| x * x).sum::<f32>();
+        for (size, decay) in [(5.0, 0.4), (35.0, 2.0), (100.0, 7.0)] {
+            let set = [("size", size), ("decay", decay), ("bass", 1.0), ("mix", 1.0)];
+            let sound =
+                whole(&reverb, RATE, &[hit.clone()], &[], &values(&reverb, &set), None, 9.0)
+                    .unwrap();
+            let [left, right] = &sound.sides;
+            let within = |from: f32, to: f32| {
+                let range = frames(from, RATE).min(left.len())..frames(to, RATE).min(left.len());
+                energy(&left[range.clone()]) + energy(&right[range])
+            };
+            let rest = |from: f32| 10.0 * within(from, 1e3).log10();
+            let rings = 60.0 / (rest(0.2 * decay) - rest(0.6 * decay)) * 0.4 * decay;
+            assert!((rings / decay - 1.0).abs() < 0.12, "{rings} s, not {decay}");
+            let louder = 10.0
+                * (within(0.0, 1e3) / hit.sides.iter().map(|side| energy(side)).sum::<f32>())
+                    .log10();
+            assert!(louder.abs() < 2.0, "{louder} dB louder at {size} m");
+            let ideal = 1.0 - 10f32.powf(-6.0 * 0.1 / decay);
+            let early = within(0.0, 0.1) / within(0.0, 1e3);
+            assert!(early > ideal / 3.0, "a gap at {size} m: {early} of {ideal}");
+            let alike = left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
+            assert!(alike.abs() < 0.2 * (energy(left) * energy(right)).sqrt());
+        }
+
+        let mut click = Sound::silent(RATE, FRAMES);
+        click.sides[0][0] = 1.0;
+        let highs = [2500.0, 5000.0, 9000.0, 18000.0].map(|damp| {
+            let set = values(&reverb, &[("damp", damp), ("mix", 1.0)]);
+            let sound = whole(&reverb, RATE, &[click.clone()], &[], &set, None, 3.0).unwrap();
+            sound.sides[0].windows(2).map(|x| (x[1] - x[0]).powi(2)).sum::<f32>()
+        });
+        assert!(highs.is_sorted_by(|a, b| a < b), "a higher `damp` is not brighter: {highs:?}");
     }
 
     #[test]
