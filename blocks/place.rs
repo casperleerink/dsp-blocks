@@ -21,16 +21,18 @@ block! {
 
 /// The speed of sound, in m/s.
 const SPEED: f32 = 343.0;
-/// From one ear to the other, in m, as far as two microphones that make a wide picture.
-const EARS: f32 = 0.4;
+/// From one ear to the other, in m, as two microphones are placed.
+const EARS: f32 = 0.2;
+/// How high both stand, in m. The echo of the floor under them gives a sound its body.
+const STAND: f32 = 1.5;
 /// The octaves from 63 Hz to 16 kHz.
 const BANDS: usize = 9;
 const LOWEST: f32 = 62.5;
 /// How many seconds the air alone lets each octave ring, by ISO 9613 at 20 degrees.
 const AIR: [f32; BANDS] = [1e9, 1e9, 1e9, 1e9, 1e9, 19.0, 7.6, 2.3, 0.7];
-/// How loud echoes are in each octave, in dB: the walls and the way sounds beam their highs forward
-/// make every place darker than its sound. The middle of 120 recorded places.
-const ECHO: [f32; BANDS] = [0.0, 2.0, 2.0, 0.0, 0.0, -3.5, -4.5, -5.5, -12.0];
+/// How loud each octave is, in dB. Every place is darker than its sound, its first sound as well as
+/// its echoes. The middle of 120 recorded places.
+const DARK: [f32; BANDS] = [-2.0, 2.0, 2.0, 0.0, 0.0, -3.5, -4.5, -5.5, -12.0];
 /// What each octave counts for how loud music in the place is.
 const WEIGHTS: [f32; BANDS] = [0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.1];
 /// How many echoes are placed one by one. After that they are too close together to tell apart.
@@ -87,9 +89,14 @@ impl Arrival {
 struct Answer {
     /// How many samples ago the sound was made. The answer starts when it arrives.
     age: usize,
+    start: usize,
+    /// How much stands around in it.
+    things: f32,
     end: usize,
     loudness: f32,
-    direct: [(usize, f32); 2],
+    /// The sound itself and what comes back from one wall, which are heard one by one, and the rest.
+    first: [Vec<f32>; 2],
+    body: [Body; 2],
     echoes: [Vec<f32>; 2],
     /// Where the echoes that were placed end, and how loud those after it are.
     dense: usize,
@@ -130,9 +137,13 @@ impl Answer {
         let listener = [
             (size[0] - along) * 0.47,
             (size[1] - across.min(size[1] * 0.8)) * 0.46,
-            size[2] * 0.37,
+            (size[2] * 0.37).min(STAND),
         ];
-        let source = [listener[0] + along, listener[1] + across.min(size[1] * 0.8), size[2] * 0.41];
+        let source = [
+            listener[0] + along,
+            listener[1] + across.min(size[1] * 0.8),
+            (size[2] * 0.41).min(STAND * 1.1),
+        ];
         let sound = Arrival::new(std::array::from_fn(|axis| source[axis] - listener[axis]));
 
         let mut noise = Noise::new(3);
@@ -145,16 +156,14 @@ impl Answer {
         let disc = (ECHOES / PI * volume / size.iter().fold(0.0f32, |a, b| a.max(*b))).sqrt();
         let ball = (ECHOES * 3.0 * volume / (4.0 * PI)).cbrt();
         let near = ball.min(disc).min(SPEED * 20.0);
-        let mut echoes = [(); 2].map(|()| vec![0.0; samples(near + EARS) + 2]);
+        let mut first = [(); 2].map(|()| vec![0.0; samples(near + EARS) + 2]);
+        let mut echoes = first.clone();
         let most = size.map(|side| (near / side) as i32 + 1);
         for x in -most[0]..=most[0] {
             for y in -most[1]..=most[1] {
                 for z in -most[2]..=most[2] {
                     let order = [x, y, z];
                     let bounces: i32 = order.iter().map(|n| n.abs()).sum();
-                    if bounces == 0 {
-                        continue;
-                    }
                     let echo = Arrival::new(std::array::from_fn(|axis| {
                         // Every other mirror room is the other way around.
                         let n = order[axis] as f32 * size[axis];
@@ -168,7 +177,8 @@ impl Answer {
                     // No wall is quite straight, or all echoes would come in step.
                     let late = noise.next().abs() * 0.03 * (bounces as f32).sqrt();
                     let whole = straight.powi(bounces).sqrt() / echo.distance;
-                    for (ear, echoes) in echoes.iter_mut().enumerate() {
+                    let into = if bounces < 2 { &mut first } else { &mut echoes };
+                    for (ear, echoes) in into.iter_mut().enumerate() {
                         let (distance, toward) = echo.at(ear);
                         if let Some(x) = echoes.get_mut(samples(distance + late)) {
                             *x += whole * toward;
@@ -185,8 +195,8 @@ impl Answer {
             .map(|band| {
                 let direct = 0.62 / (sound.distance * sound.distance);
                 WEIGHTS[band]
-                    * (direct
-                        + power / 3.0 * rings[band] / 13.8 * since(band) * gain(ECHO[band]).powi(2))
+                    * (direct + power / 3.0 * rings[band] / 13.8 * since(band))
+                    * gain(DARK[band]).powi(2)
             })
             .sum::<f32>()
             / WEIGHTS.iter().sum::<f32>();
@@ -194,12 +204,12 @@ impl Answer {
         let longest = rings.iter().fold(0.0f32, |most, ring| most.max(*ring));
         Self {
             age: start,
+            start,
+            things: 1.0 - straight,
             end: start + (longest * 2.0 * rate) as usize,
             loudness: 1.0 / energy.sqrt(),
-            direct: [0, 1].map(|ear| {
-                let (distance, toward) = sound.at(ear);
-                (samples(distance), toward / sound.distance)
-            }),
+            first,
+            body: [Body::default(); 2],
             echoes,
             dense: samples(near),
             level: (power / rate).sqrt(),
@@ -208,7 +218,7 @@ impl Answer {
             noise,
             splits: [Bank::new(rate); 2],
             fades: rings.map(|ring| (-6.91 / (ring * rate)).exp()),
-            left: std::array::from_fn(|band| since(band).sqrt() * gain(ECHO[band])),
+            left: std::array::from_fn(|band| since(band).sqrt() * gain(DARK[band])),
             cut: Tuning::new(tones.top.max(20.0), 0.0, rate),
             cuts: Default::default(),
             tones,
@@ -227,7 +237,9 @@ impl Answer {
         let echo = Arrival::new([cos * flat, sin * flat, height]);
         // Three times a flat noise is close to the bell curve of many echoes at once.
         let bell = self.noise.next() + self.noise.next() + self.noise.next();
-        let level = self.level * (1.0 - apart).sqrt() * bell;
+        // Chairs, stands and people near by scatter it at once.
+        let near = self.things * (-((self.age - self.start) as f32) / (0.02 * rate)).exp();
+        let level = self.level * (1.0 - apart + near).sqrt() * bell;
         for (ear, coming) in self.coming.iter_mut().enumerate() {
             let (distance, toward) = echo.at(ear);
             let after = (distance - 1.0 + EARS / 2.0) / SPEED * rate;
@@ -241,9 +253,8 @@ impl Answer {
             let mut x: f32 = (self.splits[ear].next(echo).iter().zip(&self.left))
                 .map(|(band, left)| band * left)
                 .sum();
-            if self.age == self.direct[ear].0 {
-                x += self.direct[ear].1;
-            }
+            let first = self.first[ear].get(self.age).unwrap_or(&0.0) * self.left[4];
+            x += self.body[ear].next(first, rate);
             for filter in &mut self.cuts[ear] {
                 x = filter.next(x, &self.cut).high;
             }
@@ -252,6 +263,25 @@ impl Answer {
         self.left.iter_mut().zip(&self.fades).for_each(|(left, fade)| *left *= fade);
         self.age += 1;
         sound
+    }
+}
+
+/// As dark as `DARK`, but with nothing late: `Bank` holds the lows back for some milliseconds, which
+/// takes a hit apart.
+#[derive(Clone, Copy, Default)]
+struct Body {
+    low: f32,
+    middle: f32,
+    high: f32,
+}
+
+impl Body {
+    fn next(&mut self, x: f32, rate: f32) -> f32 {
+        self.low += (x - self.low) * glide_hz(250.0, rate);
+        self.middle += (x - self.middle) * glide_hz(1800.0, rate);
+        let x = 0.26 * self.low + 0.42 * self.middle + 0.58 * x;
+        self.high += (x - self.high) * glide_hz(13000.0, rate);
+        self.high
     }
 }
 
@@ -354,7 +384,7 @@ impl Tones {
                     let octave = (hz / LOWEST).log2().clamp(0.0, BANDS as f32 - 1.001);
                     let band = octave as usize;
                     let ring = mix(rings[band], rings[band + 1], octave.fract());
-                    let level = level * gain(mix(ECHO[band], ECHO[band + 1], octave.fract()));
+                    let level = level * gain(mix(DARK[band], DARK[band + 1], octave.fract()));
                     let turn = TAU * hz / rate;
                     let fade = (-6.91 / (ring * rate)).exp();
                     tones.re.push(1.0);

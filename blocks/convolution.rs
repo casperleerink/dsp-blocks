@@ -7,7 +7,7 @@ block! {
     params: {
         mix: 0.3 in 0.0..=1.0, ratio, "From only the dry sound to only the place";
         predelay: 0.0 in 0.0..=0.5, s, "Before the place answers, which keeps the dry sound clear";
-        movement: 0.3 in 0.0..=1.0, ratio, "How much the air moves: 0 is exact but still, like a photograph, 1 is always changing";
+        movement: 0.6 in 0.0..=1.0, ratio, "How much the air moves: 0 is exact but still, like a photograph, 1 is always changing";
     }
 }
 
