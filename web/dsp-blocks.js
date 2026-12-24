@@ -6,7 +6,7 @@
 //   const horn = await loadBlock(context, "horn.wasm");
 //   const reverb = await loadBlock(context, "reverb.wasm");
 //
-//   const space = reverb.node({ size: 0.8 });
+//   const space = reverb.node({ size: 60, decay: 4 });
 //   space.connect(context.destination);
 //   space.parameters.get("mix").linearRampToValueAtTime(0.6, context.currentTime + 2);
 //

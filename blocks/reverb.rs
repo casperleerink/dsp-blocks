@@ -17,6 +17,9 @@ block! {
 /// The paths sound takes at the same time. The first half starts from the left, the other from
 /// the right.
 const PATHS: usize = 16;
+/// Far below hearing. Numbers that fade closer to 0 than this are slow.
+const SILENCE: f32 = 1e-20;
+
 /// How far each sample is into its block, for what glides.
 const PART: Frames = {
     let mut part = [0.0; FRAMES];
@@ -104,18 +107,23 @@ impl Delays {
             let line = &self.lines[path];
             let mask = line.len() - 1;
             let [from, to] = [from[path], to[path]].map(|t| t.max(FRAMES as f32 + 2.0));
-            let step = (to - from) / FRAMES as f32;
+            let mut near = [[0.0; FRAMES]; 4];
+            let mut part = [0.0; FRAMES];
             for i in 0..FRAMES {
-                let samples = from + step * i as f32;
+                let samples = mix(from, to, PART[i]);
                 let whole = samples as usize;
-                let t = samples - whole as f32;
+                part[i] = samples - whole as f32;
                 let start = self.at + i + line.len() - whole;
-                let [a, b, c, d] =
-                    [start + 1, start, start - 1, start - 2].map(|at| line[at & mask]);
-                let slope = (c - a) * 0.5;
-                let bend = a - 2.5 * b + 2.0 * c - 0.5 * d;
-                let twist = 1.5 * (b - c) + 0.5 * (d - a);
-                out[path][i] = ((twist * t + bend) * t + slope) * t + b;
+                for (ago, near) in near.iter_mut().enumerate() {
+                    near[i] = line[(start + 1 - ago) & mask];
+                }
+            }
+            let [a, b, c, d] = near;
+            for i in 0..FRAMES {
+                let slope = (c[i] - a[i]) * 0.5;
+                let bend = a[i] - 2.5 * b[i] + 2.0 * c[i] - 0.5 * d[i];
+                let twist = 1.5 * (b[i] - c[i]) + 0.5 * (d[i] - a[i]);
+                out[path][i] = ((twist * part[i] + bend) * part[i] + slope) * part[i] + b[i];
             }
         }
         out
@@ -128,8 +136,10 @@ fn cross(x: &mut Paths, group: usize) {
     while half > 0 {
         for start in (0..PATHS).step_by(half * 2) {
             let (a, b) = x[start..start + half * 2].split_at_mut(half);
-            for (a, b) in a.as_flattened_mut().iter_mut().zip(b.as_flattened_mut()) {
-                (*a, *b) = (*a + *b, *a - *b);
+            for (a, b) in a.iter_mut().zip(b) {
+                for i in 0..FRAMES {
+                    (a[i], b[i]) = (a[i] + b[i], a[i] - b[i]);
+                }
             }
         }
         half /= 2;
@@ -151,9 +161,12 @@ fn signs(seed: u32) -> Each {
 }
 
 /// The settings that say what space it is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Space {
     unit: f32,
+    /// The unit of the part where sound goes round. One that is short for how long it rings has
+    /// too few tones of its own, and sounds like metal.
+    round: f32,
     /// The dB that the lows and the middle lose in a second.
     low: f32,
     mid: f32,
@@ -163,13 +176,15 @@ struct Space {
 impl Space {
     fn new(params: &Params) -> Self {
         let &Params { size, decay, bass, damp, .. } = params;
-        let mid = 60.0 / decay[0];
-        Self { unit: unit(size[0]), low: mid / bass[0], mid, damp: damp[0] }
+        let (unit, mid) = (unit(size[0]), 60.0 / decay[0]);
+        let round = unit.max(0.012 * decay[0]).min(LONGEST_UNIT);
+        Self { unit, round, low: mid / bass[0], mid, damp: damp[0] }
     }
 
     fn toward(self, to: Self, amount: f32) -> Self {
         Self {
             unit: mix(self.unit, to.unit, amount),
+            round: mix(self.round, to.round, amount),
             low: mix(self.low, to.low, amount),
             mid: mix(self.mid, to.mid, amount),
             damp: mix(self.damp, to.damp, amount),
@@ -182,31 +197,35 @@ impl Space {
 struct Walls {
     low: Each,
     dull: Each,
-    gains: Option<[Gains; PATHS]>,
+    gains: Option<(Space, Gains)>,
 }
 
 #[derive(Clone, Copy)]
 struct Gains {
-    mid: f32,
+    mid: Each,
     /// What the lows have more than the middle.
-    low: f32,
+    low: Each,
     /// How far a one-pole goes, which takes the highs.
-    open: f32,
+    open: Each,
 }
 
 impl Gains {
-    /// What is left after some `seconds`.
-    fn new(seconds: f32, space: &Space, rate: f32) -> Self {
-        let damp = space.damp.min(rate * 0.4);
-        // The air alone takes 10 dB per second at 4 kHz, and more with the square of the frequency.
-        let highs = space.mid + 10.0 * (damp / 4000.0).powi(2);
-        let turn = 2.0 - 2.0 * (std::f32::consts::TAU * damp / rate).cos();
-        let k = (gain(2.0 * highs * seconds) - 1.0) / turn;
-        let mid = gain(-space.mid * seconds);
+    /// What is left of each path after some `seconds`.
+    fn new(seconds: &Each, space: &Space, rate: f32) -> Self {
+        // What the highs lose per second grows with the square of the frequency. The air alone
+        // takes 10 dB at 4 kHz.
+        let highs = space.mid / space.damp.powi(2) + 10.0 / 4000f32.powi(2);
+        let mid = seconds.map(|seconds| gain(-space.mid * seconds));
         Self {
             mid,
-            low: gain(-space.low * seconds) - mid,
-            open: 2.0 / (1.0 + (1.0 + 4.0 * k).sqrt()),
+            low: std::array::from_fn(|path| gain(-space.low * seconds[path]) - mid[path]),
+            open: seconds.map(|seconds| {
+                // Matched where 3 dB is lost, as a one-pole bends the other way beyond that.
+                let hz = (3.0 / (highs * seconds)).sqrt().min(rate * 0.4);
+                let turn = 2.0 - 2.0 * (std::f32::consts::TAU * hz / rate).cos();
+                let k = (gain(2.0 * highs * hz * hz * seconds) - 1.0) / turn;
+                2.0 / (1.0 + (1.0 + 4.0 * k).sqrt())
+            }),
         }
     }
 }
@@ -215,20 +234,31 @@ impl Walls {
     /// `seconds` is how long each path has travelled. Gives the energy of the middle that is left.
     fn next(&mut self, x: &mut Paths, seconds: Each, space: &Space, rate: f32) -> f32 {
         let bass = glide_hz(400.0, rate);
-        let next = seconds.map(|seconds| Gains::new(seconds, space, rate));
-        let now = self.gains.replace(next).unwrap_or(next);
-        for (path, x) in x.iter_mut().enumerate() {
-            let (from, to) = (now[path], next[path]);
-            let (mut low, mut dull) = (self.low[path], self.dull[path]);
-            for (x, part) in x.iter_mut().zip(PART) {
-                low += (*x - low) * bass;
-                let left = *x * mix(from.mid, to.mid, part) + low * mix(from.low, to.low, part);
-                dull += (left - dull) * mix(from.open, to.open, part);
-                *x = dull;
+        let next = match self.gains {
+            Some((same, gains)) if same == *space => gains,
+            _ => Gains::new(&seconds, space, rate),
+        };
+        let (_, now) = self.gains.replace((*space, next)).unwrap_or((*space, next));
+        // All paths at once per sample, which is several times faster than path by path.
+        let mut out = [[0.0; PATHS]; FRAMES];
+        for (i, out) in out.iter_mut().enumerate() {
+            let into: Each = std::array::from_fn(|path| x[path][i] + SILENCE);
+            let part = PART[i];
+            for path in 0..PATHS {
+                self.low[path] += (into[path] - self.low[path]) * bass;
+                let left = into[path] * mix(now.mid[path], next.mid[path], part)
+                    + self.low[path] * mix(now.low[path], next.low[path], part);
+                let open = mix(now.open[path], next.open[path], part);
+                self.dull[path] += (left - self.dull[path]) * open;
             }
-            (self.low[path], self.dull[path]) = (low, dull);
+            *out = self.dull;
         }
-        next.iter().map(|gains| gains.mid * gains.mid).sum::<f32>() / PATHS as f32
+        for path in 0..PATHS {
+            for i in 0..FRAMES {
+                x[path][i] = out[i][path];
+            }
+        }
+        next.mid.iter().map(|mid| mid * mid).sum::<f32>() / PATHS as f32
     }
 }
 
@@ -278,21 +308,21 @@ struct Reverb {
 
 impl Reverb {
     fn new(rate: f32) -> Self {
-        let ear = signs(11);
+        let ear = signs(51);
         Self {
             rate,
             before: [Delay::new(0.5, rate), Delay::new(0.5, rate)],
             rumble: Default::default(),
             rough: [
-                Delays::new(1, 0.0..0.03, rate),
-                Delays::new(2, 0.0..0.08, rate),
-                Delays::new(3, 0.0..0.2, rate),
+                Delays::new(41, 0.0..0.03, rate),
+                Delays::new(42, 0.0..0.08, rate),
+                Delays::new(43, 0.0..0.2, rate),
             ],
-            first: Delays::new(4, 0.12..0.85, rate),
+            first: Delays::new(44, 0.12..0.85, rate),
             first_loss: Walls::default(),
-            round: Delays::new(5, 0.6..1.6, rate),
+            round: Delays::new(45, 0.6..1.6, rate),
             round_loss: Walls::default(),
-            round_rough: Delays::new(6, 0.0..0.3, rate),
+            round_rough: Delays::new(46, 0.0..0.3, rate),
             drift: Drift {
                 noise: Noise::new(7),
                 from: [0.0; PATHS],
@@ -302,7 +332,7 @@ impl Reverb {
             times: None,
             space: None,
             level: None,
-            signs: signs(8),
+            signs: signs(48),
             // Half of the paths differ, so the two ears have nothing in common.
             ears: [ear, std::array::from_fn(|i| if i % 2 == 0 { ear[i] } else { -ear[i] })],
         }
@@ -321,9 +351,9 @@ impl Reverb {
         let mut x = [[0.0; FRAMES]; PATHS];
         for side in 0..2 {
             for i in 0..FRAMES {
-                self.before[side].write(inputs[0][side][i]);
+                self.before[side].write(inputs[0][side][i] + SILENCE);
                 let into = self.before[side].read(params.predelay[i] * rate + 2.0);
-                let into = self.rumble[side].next(into, &rumble).high + 1e-20;
+                let into = self.rumble[side].next(into, &rumble).high;
                 for path in 0..PATHS / 2 {
                     x[side * PATHS / 2 + path][i] = into * (2.0 / PATHS as f32).sqrt();
                 }
@@ -341,18 +371,18 @@ impl Reverb {
 
         let drift = self.drift.next(FRAMES as f32 / rate);
         let times = std::array::from_fn(|path| {
-            self.round.times[path] * samples * (1.0 + 0.004 * drift[path])
+            self.round.times[path] * space.round * rate * (1.0 + 0.004 * drift[path])
         });
         let mut round = self.round.read_moving(&self.times.unwrap_or(times), &times);
         self.times = Some(times);
         let rough = self.round_rough.times.iter().sum::<f32>() / PATHS as f32;
-        let seconds = self.round.times.map(|time| (time + rough) * unit);
+        let seconds = self.round.times.map(|time| (time + rough) * space.round);
         let left = self.round_loss.next(&mut round, seconds, &space, rate);
 
         let mut back = round;
         cross(&mut back, PATHS);
         self.round_rough.write(&back);
-        back = self.round_rough.read(samples);
+        back = self.round_rough.read(space.round * rate);
         flip(&mut back, &self.signs);
         for (x, first) in back.as_flattened_mut().iter_mut().zip(first.as_flattened()) {
             *x += first;
@@ -361,12 +391,12 @@ impl Reverb {
         self.round.write(&back);
 
         // As much energy as came in, however long it rings.
-        let level = 1.0 / (0.5 + left / (1.0 - left)).sqrt();
+        let level = 1.0 / (0.4 + 2.0 * left / (1.0 - left)).sqrt();
         let was = self.level.replace(level).unwrap_or(level);
         for side in 0..2 {
             let mut wet = [0.0; FRAMES];
             for path in 0..PATHS {
-                let near = if path * 2 / PATHS == side { 0.75 } else { 0.35 };
+                let near = if path * 2 / PATHS == side { 0.6 } else { 0.3 };
                 let early = near * (1.25 - 0.6 * self.first.times[path]);
                 let ear = self.ears[side][path];
                 for i in 0..FRAMES {
