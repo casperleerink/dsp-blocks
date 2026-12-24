@@ -53,9 +53,9 @@ block! {
         machine: "shape2=3.5 tune2=12.1 level2=0.6 unison=3 sub=0.3 sync=2.6 fold=0.1 cutoff=1300 follow=0 resonance=0.3 feedback=0.2 drive=3 env=0 attack=0.8 sustain=1 release=9 solo=1 touch=0.8", "Huge and low, at 30 to 60 Hz. Move sync, fold and cutoff over many seconds";
         pluck: "shape=3.35 tune2=12.05 level2=0.45 cutoff=1200 follow=0.6 resonance=0.25 env=2.6 env_decay=0.3 attack=0.001 decay=0.7 sustain=0 release=0.6 touch=1 body=0.45 strike=0.35 material=1.25 ring=1.6 damp=0.4", "Short and quick, for patterns. Move the cutoff over the pattern";
         wood: "level=0 level2=0 strike=1 body=1 material=2 cutoff=2600 ring=1.1 damp=0.4 touch=1 analog=0.3", "Struck bars. Most hits soft, a few hard";
-        bells: "level=0 level2=0 strike=1 body=1 material=2.7 cutoff=2600 ring=5 damp=0.2 touch=1 analog=0.3", "Struck metal. For a deep one: low notes, material=3.3, cutoff=900";
+        bells: "level=0 level2=0 strike=1 body=1 material=2.7 cutoff=2600 ring=5.6 damp=0.2 touch=1 analog=0.3", "Struck metal. For a deep one: low notes, material=3.3, ring=11, cutoff=900";
         pipe: "level2=0.3 noise=0.8 cutoff=3000 env_decay=0.12 attack=0.05 decay=0.5 sustain=0.9 solo=1 glide=0.09 touch=1 vibrato=14 body=0.8 material=0.12 ring=0.3 damp=0.18 analog=0.4", "Blown, with breath. Swell each note";
-        bowl: "shape2=1 level2=0.5 noise=1 unison=2 spread=0.2 cutoff=4500 env=0 attack=1.2 sustain=1 release=4 body=0.9 material=2.4 ring=5 damp=0.12 analog=0.4", "Rubbed until it sings. Long chords, with the material moving slowly";
+        bowl: "shape2=1 level2=0.5 noise=1 unison=2 spread=0.2 cutoff=4500 env=0 attack=1.2 sustain=1 release=4 body=0.9 material=2.4 ring=5.6 damp=0.12 analog=0.4", "Rubbed until it sings. Long chords, with the material moving slowly";
     }
 }
 
@@ -323,6 +323,8 @@ impl Group {
             let (from, to) = (player.last.body, player.next.body);
             if player.sounds && from + to > 0.0 {
                 player.body.sound(waves, from, to);
+            } else if player.body.loud > 0.0 {
+                player.body = Body::default();
             }
             for (all, waves) in all.iter_mut().zip(waves) {
                 for i in 0..FAST {
@@ -422,7 +424,11 @@ impl Player {
             (self.last, self.next) = Default::default();
             return;
         }
-        let slides = held && self.note > 0 && row != self.row;
+        let gates = [self.row, row].map(|row| &params.voices[row].gate[i + 1 - STEP..=i]);
+        let overlap = gates[0].iter().zip(gates[1]).any(|(a, b)| a.min(*b) > 0.5);
+        // Or back to a note that was held all along.
+        let slides =
+            held && self.note > 0 && row != self.row && (overlap || note < self.note);
         let starts = held && !slides && note != self.note;
         self.note = note;
         if held {
@@ -539,6 +545,9 @@ impl Player {
         self.octave = octave + self.slid * (1.0 - smooth(0.0, slides.max(1e-3), now));
         let slid = if self.slid == 0.0 { 0.0 } else { touch };
         let dip = slid * smooth(0.0, 0.02, now) * (1.0 - smooth(0.03, 0.12, now));
+        if now > slides.max(0.12) {
+            self.slid = 0.0;
+        }
 
         // It belongs to the phrase: one that starts anew on each note sounds like a machine.
         let depth = (0.35 + 0.8 * self.effort) * smooth(0.1, 0.9, self.phrase);
@@ -598,7 +607,7 @@ impl Player {
     fn sound(&mut self, output: &mut [Quick; 2]) {
         let (from, to) = (&self.last, &self.next);
         for copy in 0..COPIES {
-            if to.gains[0][copy] + from.gains[0][copy] == 0.0 {
+            if to.turn[0][copy] + from.turn[0][copy] == 0.0 {
                 continue;
             }
             let mut turns = [[0.0; FAST]; 2];
@@ -820,8 +829,9 @@ impl Body {
             let own = split * (0.6 + 0.4 * sine(0.37 * k as f32));
             for (side, turns) in self.turns.iter_mut().enumerate() {
                 let turn = turn * if side == 0 { 1.0 - own } else { 1.0 + own };
-                turns[0][k] = near * sine(turn + 0.25);
-                turns[1][k] = near * sine(turn);
+                // Exact, as an error here is one more turn after turn: it would never die.
+                let (sin, cos) = (TAU * turn).sin_cos();
+                (turns[0][k], turns[1][k]) = (near * cos, near * sin);
             }
             let hearing = above(1.0 - above(turn - 0.3) * 8.0);
             self.takes[k] = level * hearing * sine(0.5 * self.spot * (k + 1) as f32);

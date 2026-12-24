@@ -830,6 +830,30 @@ mod tests {
     }
 
     #[test]
+    fn a_solo_synth_strikes_each_note_that_does_not_overlap_and_every_ring_dies() {
+        let synth = Block::find("synth").unwrap();
+        let play = |score: &str, set: &[(&str, f32)]| {
+            let notes = Note::score(score, 1.0).unwrap();
+            let set = values(&synth, &[&[("solo", 1.0)], set].concat());
+            whole(&synth, RATE, &[], &notes, &set, None, 12.0).unwrap()
+        };
+        let peak = |sound: &Sound, from: f32, to: f32| {
+            let range = frames(from, RATE)..frames(to, RATE);
+            sound.sides[0][range].iter().fold(0f32, |most, x| most.max(x.abs()))
+        };
+        let short = [("decay", 0.1), ("sustain", 0.0)];
+        let first = r#"{"at": 0, "length": 0.5, "note": "A3"}"#;
+        let touching = format!(r#"[{first}, {{"at": 0.5, "length": 0.5, "note": "C4"}}]"#);
+        assert!(peak(&play(&touching, &short), 0.5, 1.0) > 0.05);
+        let overlapping = format!(r#"[{first}, {{"at": 0.4, "length": 0.6, "note": "C4"}}]"#);
+        assert!(peak(&play(&overlapping, &short), 0.5, 1.0) < 0.01);
+
+        let struck = [("level", 0.0), ("level2", 0.0), ("strike", 1.0), ("body", 1.0)];
+        let sound = play(&format!("[{first}]"), &[&struck[..], &[("ring", 60.0)]].concat());
+        assert!(peak(&sound, 10.0, 12.0) < 0.5 * peak(&sound, 0.0, 2.0));
+    }
+
+    #[test]
     fn a_new_block_builds_and_plays_in_both_languages() {
         for (name, template) in [
             ("tone.rs", include_str!("../templates/block.rs")),
