@@ -71,17 +71,6 @@ struct Mode {
     wakes: f32,
 }
 
-/// `sin(2π phase)`, without a branch so a whole block of it goes at once.
-fn sine(phase: f32) -> f32 {
-    let phase = phase + 0.25;
-    let at = 0.25 - (phase - phase.floor() - 0.5).abs();
-    let x = std::f32::consts::TAU * at;
-    let square = x * x;
-    x * (1.0
-        - square
-            * (1.0 / 6.0 - square * (1.0 / 120.0 - square * (1.0 / 5040.0 - square / 362_880.0))))
-}
-
 impl Drum {
     fn new(rate: f32) -> Self {
         let mut noise = Noise::new(17);

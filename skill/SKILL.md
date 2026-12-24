@@ -12,6 +12,7 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 ```sh
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
 dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
+dsp run synth --notes lead.json solo=1 cutoff=0:600,8:3000 vibrato=13 -o lead.wav      # your own sounds, played by a hand
 dsp run reverb brass.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
 dsp run filter saw.wav cutoff=0:200,4:3000 resonance=0.5 drive=6 -o warm.wav     # an analog ladder, or analog=0: clean
@@ -41,6 +42,8 @@ A syllable for `throat`, here "bao" that swells and closes. Vary the vowels, len
 {"at": 0, "length": 1.5, "note": "D2", "velocity": [[0, 0.6], [0.6, 0.9], [1.5, 0.4]],
  "vowel": [[0, 2], [1.2, 1]], "mouth": [[0, -1], [0.05, -1], [0.08, 1], [1.43, 1], [1.5, 0.35]]}
 ```
+
+`dsp info synth` ends with sounds to start from: a lead, a pad, a bass, struck wood, bells, a blown pipe. Pick the nearest, then move its material, waves and filter until it belongs to this game or song alone.
 
 ## You cannot hear it, so measure it
 

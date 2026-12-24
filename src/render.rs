@@ -778,6 +778,58 @@ mod tests {
     }
 
     #[test]
+    fn every_sound_to_start_from_plays() {
+        let score = r#"[{"at": 0, "length": 1, "note": "C3"}]"#;
+        let note = Note::score(score, 1.0).unwrap();
+        for (block, _) in host::list().unwrap() {
+            for start in &block.description.starts {
+                let mut set = values(&block, &[]);
+                for setting in &start.settings {
+                    let (name, value) = setting.split_once('=').unwrap();
+                    let index = param(&block, name).unwrap();
+                    let param = &block.description.params[index];
+                    set[index] = Some(Value::parse(value, param, RATE).unwrap());
+                }
+                let peak = whole(&block, RATE, &[], &note, &set, None, 2.0).unwrap().peak();
+                assert!((0.01..1.0).contains(&peak), "{} peaks at {peak}", start.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_synth_is_in_tune_and_a_loud_chord_adds_no_notes_of_its_own() {
+        let synth = Block::find("synth").unwrap();
+        let play = |chord: &[f32], analog: f32| {
+            let notes: Vec<_> = (chord.iter())
+                .map(|hz| format!(r#"{{"at": 0, "length": 1, "freq": {hz}, "velocity": 1}}"#))
+                .collect();
+            let notes = Note::score(&format!("[{}]", notes.join(",")), 1.0).unwrap();
+            let set = [("shape", 0.0), ("level2", 0.0), ("analog", analog), ("touch", 1.0)];
+            whole(&synth, RATE, &[], &notes, &values(&synth, &set), None, 1.0).unwrap()
+        };
+        for hz in [55.0, 440.0, 2500.0] {
+            let off = cents_off(&play(&[hz], 0.0), f64::from(hz));
+            assert!(off.abs() < 1.0, "{hz} Hz is {off:.1} cents off");
+        }
+
+        let sound = play(&[73.0, 110.0, 233.0, 349.0, 440.0, 587.0], 0.5);
+        let level = |hz: f64| {
+            let [mut re, mut im] = [0.0; 2];
+            for i in 0..12_000 {
+                let window = 1.0 - (TAU * i as f64 / 12_000.0).cos();
+                let x = f64::from(sound.sides[0][24_000 + i]) * window;
+                let (sin, cos) = (TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+                (re, im) = (re + x * cos, im + x * sin);
+            }
+            20.0 * re.hypot(im).log10()
+        };
+        for between in [587.0 - 440.0, 2.0 * 440.0 - 587.0, 2.0 * 587.0 - 440.0] {
+            let added = level(between) - level(440.0);
+            assert!(added < -30.0, "{added:.0} dB at {between} Hz, which nobody played");
+        }
+    }
+
+    #[test]
     fn a_new_block_builds_and_plays_in_both_languages() {
         for (name, template) in [
             ("tone.rs", include_str!("../templates/block.rs")),

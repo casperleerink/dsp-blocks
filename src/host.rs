@@ -25,6 +25,15 @@ pub struct Param {
     pub about: String,
 }
 
+/// Settings that make a sound of their own, to go on from.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub name: String,
+    /// As `name=value`.
+    pub settings: Vec<String>,
+    pub about: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Description {
     pub about: String,
@@ -33,6 +42,7 @@ pub struct Description {
     pub voices: usize,
     pub latency_ms: f32,
     pub params: Vec<Param>,
+    pub starts: Vec<Start>,
 }
 
 impl Description {
@@ -47,6 +57,7 @@ impl Description {
                     "voices" => description.voices = rest.parse()?,
                     "latency_ms" => description.latency_ms = rest.parse()?,
                     "param" => description.params.push(Param::parse(rest)?),
+                    "start" => description.starts.push(Start::parse(rest)?),
                     _ => bail!("no such word: `{word}`"),
                 }
                 Ok(())
@@ -71,6 +82,17 @@ impl Description {
 
     fn rows(&self) -> usize {
         self.inputs * 2 + 2 + self.params.len() + self.voices * VOICE_ROWS
+    }
+}
+
+impl Start {
+    fn parse(text: &str) -> Result<Self> {
+        let (name, rest) = text.split_once(' ').context("a start is: name settings about")?;
+        let words: Vec<_> = rest.split(' ').collect();
+        let (settings, about) =
+            words.split_at(words.iter().take_while(|word| word.contains('=')).count());
+        let settings = settings.iter().map(|&setting| setting.into()).collect();
+        Ok(Self { name: name.into(), settings, about: about.join(" ") })
     }
 }
 
