@@ -12,6 +12,9 @@ use crate::sound::Sound;
 
 /// Quieter than this is silence.
 const QUIET: f32 = 1e-5;
+/// As quiet as a note must be to be over: far less, as many notes or a whole piece through an
+/// impulse response add up.
+const NOTE_QUIET: f32 = 1e-6;
 /// How long a note must be silent before it is over.
 const NOTE_REST: f32 = 0.25;
 /// How long a whole piece must be, which is longer than the space between two echoes.
@@ -272,6 +275,7 @@ pub enum Length {
     /// At least this long, then until it is silent for a while, but at most so much longer.
     UntilSilent {
         least: usize,
+        quiet: f32,
         rest: usize,
         longest: usize,
     },
@@ -292,12 +296,16 @@ fn run(
     }
     let latency = (block.description.latency_ms * rate as f32 / 1000.0).round() as usize;
     let mut sound = Sound::silent(rate, 0);
+    let quiet = match length {
+        Length::Exact(_) => QUIET,
+        Length::UntilSilent { quiet, .. } => quiet,
+    };
     let mut heard = 0;
     loop {
         let start = sound.len();
         let over = match length {
             Length::Exact(length) => start >= length + latency,
-            Length::UntilSilent { least, rest, longest } => {
+            Length::UntilSilent { least, rest, longest, .. } => {
                 start >= least + latency && (start >= heard + rest || start >= least + longest)
             }
         };
@@ -333,7 +341,7 @@ fn run(
         }
         for (side, frames) in sound.sides.iter_mut().zip(&frames) {
             side.extend_from_slice(frames);
-            if let Some(last) = frames.iter().rposition(|x| x.abs() > QUIET) {
+            if let Some(last) = frames.iter().rposition(|x| x.abs() > quiet) {
                 heard = heard.max(start + last + 1);
             }
         }
@@ -368,11 +376,12 @@ pub fn notes(
             values[gate] = Some(Value::Sound(on));
             let length = Length::UntilSilent {
                 least: held,
+                quiet: NOTE_QUIET,
                 rest: frames(NOTE_REST, rate),
                 longest: frames(tail, rate),
             };
             let mut sound = run(block, rate, &[], &values, &[], length)?;
-            sound.resize(sound.end(QUIET));
+            sound.resize(sound.end(NOTE_QUIET));
             Ok::<_, anyhow::Error>(sound)
         })()
         .with_context(|| format!("note {}", index + 1))?;
@@ -397,6 +406,7 @@ pub fn whole(
         Some(seconds) => Length::Exact(frames(seconds, rate)),
         None => Length::UntilSilent {
             least: ends.max().unwrap_or(0),
+            quiet: QUIET,
             rest: frames(WHOLE_REST, rate),
             longest: frames(tail, rate),
         },
@@ -409,7 +419,7 @@ mod tests {
     use std::f64::consts::TAU;
 
     use super::*;
-    use crate::{compile, host};
+    use crate::{compile, host, measure};
 
     const RATE: u32 = 48000;
 
@@ -525,7 +535,8 @@ mod tests {
                         };
                         let sound = whole(&block, RATE, &inputs, &notes, &ends, None, 5.0).unwrap();
                         let peak = sound.peak();
-                        assert!(peak < 1000.0, "{} runs away to {peak}", block.name);
+                        // Two loud tones convolved are this loud by right. What runs away gets far beyond.
+                        assert!(peak < 1e5, "{} runs away to {peak}", block.name);
                     }
                 });
             }
@@ -579,6 +590,41 @@ mod tests {
                     .sum();
                 assert!((sum - f64::from(wet[at])).abs() < 1e-4, "{sum} is {} at {at}", wet[at]);
             }
+        }
+    }
+
+    #[test]
+    fn a_sound_from_one_side_fills_the_place() {
+        let block = Block::find("convolution").unwrap();
+        let [dry, _] = echo(0.5).sides;
+        let sound = Sound { rate: RATE, sides: [dry.clone(), vec![0.0; dry.len()]] };
+        let set = values(&block, &[("mix", 1.0)]);
+        let wet = whole(&block, RATE, &[sound, echo(1.5)], &[], &set, None, 5.0).unwrap();
+        let level = |side: &[f32], from, to| {
+            let part = &side[frames(from, RATE)..frames(to, RATE)];
+            measure::db((part.iter().map(|x| x * x).sum::<f32>() / part.len() as f32).sqrt())
+        };
+        let [left, right] = &wet.sides;
+        assert!(level(left, 0.0, 0.02) > level(right, 0.0, 0.02) + 20.0, "it lost its side");
+        assert!((level(left, 0.8, 1.5) - level(right, 0.8, 1.5)).abs() < 2.0, "half a place");
+    }
+
+    #[test]
+    fn a_place_rings_as_long_as_asked_and_is_as_loud_as_any_other() {
+        let block = Block::find("place").unwrap();
+        for (size, distance, decay) in [(3.0, 1.0, 0.5), (30.0, 10.0, 2.0), (90.0, 30.0, 6.0)] {
+            let set = [("length", size), ("width", size * 0.6), ("height", size * 0.4)];
+            let set =
+                [&set[..], &[("distance", distance), ("decay", decay), ("bass", 1.0)]].concat();
+            let answer =
+                notes(&block, RATE, &[Note::single(0.01)], &values(&block, &set), 20.0).unwrap();
+            let (_, found) = crate::impulse::clean(&answer, 1.0);
+            let ring: f32 = (found.split("500 Hz ").nth(1).unwrap().split(' ').next().unwrap())
+                .parse()
+                .unwrap();
+            assert!((ring / decay - 1.0).abs() < 0.2, "{decay} s became {ring} s");
+            let energy: f32 = answer.sides.iter().flatten().map(|x| x * x / 2.0).sum();
+            assert!((0.1..2.0).contains(&energy), "{size} m is {energy} times as loud");
         }
     }
 

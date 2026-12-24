@@ -118,3 +118,22 @@ impl Sound {
         Ok(writer.finalize()?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_rate_keeps_the_sound_and_adds_none() {
+        let tone = |rate: u32, hz: f64| -> Vec<f32> {
+            let turn = 2.0 * PI * hz / f64::from(rate);
+            (0..rate / 4).map(|i| (f64::from(i) * turn).sin() as f32).collect()
+        };
+        let sound = Sound { rate: 96000, sides: [tone(96000, 5000.0), tone(96000, 30000.0)] };
+        let [kept, gone] = sound.at_rate(44100).sides;
+        for (i, x) in tone(44100, 5000.0).iter().enumerate().skip(200).take(10000) {
+            assert!((kept[i] - x).abs() < 1e-3, "{} is not {x}", kept[i]);
+            assert!(gone[i].abs() < 1e-3, "{} above what it can hold", gone[i]);
+        }
+    }
+}

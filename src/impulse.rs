@@ -204,7 +204,10 @@ impl Decay {
         }
         // Over three blocks, as noise goes up and down.
         let smooth = |i: usize| db(mean(i.saturating_sub(1)..(i + 2).min(count)));
-        let loudest = (0..count).max_by(|&a, &b| levels[a].total_cmp(&levels[b]))?;
+        // The first sound is not part of the decay, and often far louder.
+        let first = (seconds(0.02, rate) / block).clamp(1, count / 4);
+        let loudest = (first..count).max_by(|&a, &b| levels[a].total_cmp(&levels[b]))?;
+        let pause = (seconds(0.15, rate) / block).clamp(1, count / 8);
         let deepest = db(levels[loudest]) - DEPTH;
         // The middle one, as a recording may end in silence or a cough.
         let noise_after = |after: usize| {
@@ -217,7 +220,9 @@ impl Decay {
         for _ in 0..10 {
             // Not deeper than 50 dB: what is left under that is often a hum that dies slower.
             let floor = (noise + 8.0).max(db(levels[loudest]) - 50.0);
-            let to = (loudest..count).find(|&i| smooth(i) < floor).unwrap_or(count);
+            // Between the first echoes it can be silent for a moment.
+            let over = |i: usize| (i..(i + pause).min(count)).all(|i| smooth(i) < floor);
+            let to = (loudest..count).find(|&i| over(i)).unwrap_or(count);
             let from = (loudest..to).find(|&i| smooth(i) < db(levels[loudest]) - 5.0);
             let range = from.unwrap_or(loudest)..to;
             if range.len() < 5 {
@@ -273,12 +278,12 @@ impl Decay {
         let end =
             ((self.level - silence) / slower).max(clear.min((self.level - silence) / self.fall));
         let end = seconds(end, rate).min(whole.len());
-        for i in 0..end {
+        for (i, (a, b)) in hiss[0].iter().zip(&hiss[1]).enumerate().take(end) {
             let time = i as f32 / rate;
             let made = ((time - from) / (clear - from)).clamp(0.0, 1.0);
             let longer = gain((self.fall - slower) * time.min(clear));
             let line = level * gain(-slower * time) * made.sqrt();
-            let noise = [cos * hiss[0][i] + sin * hiss[1][i], sin * hiss[0][i] + cos * hiss[1][i]];
+            let noise = [cos * a + sin * b, sin * a + cos * b];
             for side in 0..2 {
                 let recorded = sides[side].get(i).unwrap_or(&0.0) * (1.0 - made).sqrt();
                 whole.sides[side][i] += recorded * longer + noise[side] * line;
@@ -341,14 +346,46 @@ impl Bands {
     fn loudness(&self, sound: &Sound) -> f32 {
         let spectra = sound.sides.each_ref().map(|side| self.spectrum(side));
         let (mut sum, mut weights) = (0.0f64, 0.0f64);
-        for bin in 1..self.size / 2 {
+        for (bin, (left, right)) in spectra[0].iter().zip(&spectra[1]).enumerate().skip(1) {
             let octaves = (bin as f32 * self.rate / self.size as f32 / 800.0).log2().abs();
             // As many octaves count the same, a bin counts less the higher it is.
             let weight = f64::from((4.0 - octaves).clamp(0.0, 1.0)) / bin as f64;
-            sum +=
-                weight * f64::from(spectra[0][bin].norm_sqr() + spectra[1][bin].norm_sqr()) / 2.0;
+            sum += weight * f64::from(left.norm_sqr() + right.norm_sqr()) / 2.0;
             weights += weight;
         }
         ((sum / weights).sqrt() as f32).max(1e-10)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_starts_at_once_and_dies_below_its_noise() {
+        let rate = 48000;
+        let (silence, fall) = (rate / 2, 30.0);
+        let noise = [5, 6].map(|seed| hiss(seed, 4 * rate));
+        let ring = [7, 8].map(|seed| hiss(seed, 4 * rate));
+        let sides = [0, 1].map(|side| {
+            (0..4 * rate)
+                .map(|i| {
+                    let since = i.checked_sub(silence).map(|i| i as f32 / rate as f32);
+                    let ring = since.map_or(0.0, |t| ring[side][i] * gain(-fall * t));
+                    0.2 * ring + 0.0005 * noise[side][i]
+                })
+                .collect()
+        });
+        let (response, _) = clean(&Sound { rate: rate as u32, sides }, 1.0);
+        // The level at a time, against the start.
+        let level = |from: f32| {
+            let at = |time: f32| (time * rate as f32) as usize;
+            let part = |from: f32| energy(&response, at(from)..at(from + 0.1));
+            db(part(from)) - db(part(0.0))
+        };
+        for time in [0.5, 1.0, 1.5, 2.0, 2.4] {
+            let asked = -fall * time;
+            assert!((level(time) - asked).abs() < 3.0, "{} dB at {time} s", level(time));
+        }
     }
 }

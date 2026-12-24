@@ -295,7 +295,7 @@ impl Step {
 }
 
 /// In which of the phases of a step the spectra are multiplied.
-const MULTIPLY: std::ops::Range<usize> = 4..12;
+const MULTIPLY: std::ops::Range<usize> = 1..12;
 
 impl Long {
     fn new(longest: usize) -> Self {
