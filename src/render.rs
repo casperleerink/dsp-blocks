@@ -663,6 +663,42 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_cuts_the_same_clean_or_analog_but_only_the_ladder_warms() {
+        let filter = Block::find("filter").unwrap();
+        let through = |hz: f64, level: f32, set: &[(&str, f32)]| {
+            let mut sound = Sound::silent(RATE, RATE as usize);
+            for side in &mut sound.sides {
+                for (i, x) in side.iter_mut().enumerate() {
+                    *x = level * (i as f64 / f64::from(RATE) * hz * TAU).sin() as f32;
+                }
+            }
+            whole(&filter, RATE, &[sound], &[], &values(&filter, set), None, 0.0).unwrap()
+        };
+        // In dB, how much there is of a tone.
+        let tone = |sound: &Sound, hz: f64| {
+            let [mut re, mut im] = [0.0; 2];
+            for (i, x) in sound.sides[0].iter().enumerate().skip(12_000).take(24_000) {
+                let (sin, cos) = (i as f64 / f64::from(RATE) * hz * TAU).sin_cos();
+                re += f64::from(*x) * cos;
+                im += f64::from(*x) * sin;
+            }
+            20.0 * (re.hypot(im) / 12_000.0 + 1e-9).log10()
+        };
+        for analog in [0.0, 1.0] {
+            for (kind, kept, cut) in [(0.0, 100.0, 4000.0), (2.0, 8000.0, 250.0)] {
+                let set =
+                    [("analog", analog), ("kind", kind), ("cutoff", 1000.0), ("resonance", 0.0)];
+                let quiet = |hz: f64| tone(&through(hz, 0.01, &set), hz) + 40.0;
+                assert!(quiet(kept).abs() < 1.5, "{analog} {kind} loses {}", quiet(kept));
+                assert!(quiet(cut) < -44.0, "{analog} {kind} leaves {}", quiet(cut));
+            }
+            let loud = through(200.0, 0.5, &[("analog", analog), ("drive", 6.0)]);
+            let second = tone(&loud, 400.0) - tone(&loud, 200.0);
+            assert_eq!(second > -60.0, analog > 0.5, "{second} dB of an even overtone");
+        }
+    }
+
+    #[test]
     fn a_new_block_builds_and_plays_in_both_languages() {
         for (name, template) in [
             ("tone.rs", include_str!("../templates/block.rs")),

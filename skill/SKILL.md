@@ -15,6 +15,7 @@ dsp run reverb choir.wav size=35 decay=2.5 mix=0.3 -o wet.wav                   
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
 dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
+dsp run filter saw.wav cutoff=0:200,4:3000 resonance=0.5 drive=6 -o warm.wav     # an analog ladder, or analog=0: clean
 dsp run compressor pad.wav kick.wav key=1 threshold=-30 -o ducked.wav            # the kick pushes the pad down
 dsp run reverb hit.wav mix=0:0,2:1 -o away.wav                                   # a setting that moves: seconds:value
 dsp mix kick.wav wet.wav@0:-4 vocal.wav@8.5:-2 -o mix.wav                        # file@seconds:dB
@@ -58,6 +59,7 @@ Only for a sound that must also play live in a browser, or that others should us
 
 ```sh
 dsp new growl.rs     # or growl.c: a block that works, to change
+dsp kit              # what a block in Rust can use: a clean and an analog filter, delays, noise
 dsp build growl.rs   # to ./blocks/growl.wasm, then `dsp run growl` like any other
 ```
 

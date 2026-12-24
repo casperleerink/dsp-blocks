@@ -50,6 +50,8 @@ enum Command {
     },
     /// Start a block of your own, from a file that already works: name.rs or name.c
     New { source: PathBuf },
+    /// Print what `use block::*` gives a block in Rust: filters, delays, noise
+    Kit,
     /// Compile a block to ./blocks, where the other commands find it by name
     Build { source: PathBuf },
     /// Write blocks, and the script that plays them, to a folder of a web page
@@ -130,6 +132,10 @@ fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::New { source } => new(&source),
+        Command::Kit => {
+            print!("{}", compile::SDK_RUST);
+            Ok(())
+        }
         Command::Build { source } => build(&source),
         Command::Web { folder, blocks } => web(&folder, &blocks),
         Command::Skill => {

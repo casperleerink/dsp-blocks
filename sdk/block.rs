@@ -177,26 +177,28 @@ pub struct Filtered {
     pub high: f32,
 }
 
-/// What a `Filter` needs of its cutoff and resonance. One serves several filters.
+/// What a `Filter` or a `Ladder` needs of its cutoff and resonance. One serves several.
 #[derive(Clone, Copy)]
 pub struct Tuning {
     g: f32,
     k: f32,
     a: f32,
+    resonance: f32,
 }
 
 impl Tuning {
     /// `resonance` is 0 for none to 1 for just before it rings by itself.
     pub fn new(hz: f32, resonance: f32, rate: f32) -> Self {
         let g = (PI * (hz / rate).clamp(1e-5, 0.49)).tan();
-        let k = std::f32::consts::SQRT_2 * (1.0 - resonance.clamp(0.0, 0.985));
-        Self { g, k, a: 1.0 / (1.0 + g * (g + k)) }
+        let resonance = resonance.clamp(0.0, 0.985);
+        let k = std::f32::consts::SQRT_2 * (1.0 - resonance);
+        Self { g, k, a: 1.0 / (1.0 + g * (g + k)), resonance }
     }
 }
 
 impl Filter {
     pub fn next(&mut self, x: f32, tuning: &Tuning) -> Filtered {
-        let Tuning { g, k, a } = *tuning;
+        let Tuning { g, k, a, .. } = *tuning;
         let high = (x - (g + k) * self.a - self.b) * a;
         let band = g * high + self.a;
         let low = g * band + self.b;
@@ -204,4 +206,142 @@ impl Filter {
         self.b = 2.0 * low - self.b;
         Filtered { low, band, high }
     }
+}
+
+/// The filter of the old synths, twice as steep as a `Filter`: four stages of transistors in a
+/// row, and the last one back into the first. A sound over about 0.3 bends in each of them, which
+/// is its warmth. From a resonance of 0.95 it sings by itself. Run it `Oversampled`.
+#[derive(Clone, Copy, Default)]
+pub struct Ladder {
+    memory: [f32; 4],
+    /// What went into the first stage, and what came out of each.
+    now: [f32; 5],
+}
+
+impl Ladder {
+    pub fn next(&mut self, x: f32, tuning: &Tuning) -> Filtered {
+        // No two transistors are the same, so it leans to one side: that gives the even overtones.
+        const LEAN: f32 = 0.05;
+        let g = tuning.g;
+        let back = 4.3 * tuning.resonance;
+        // It loses its lows as it peaks. This gives half of that back.
+        let x = x * (1.0 + back).sqrt() + LEAN;
+        // What a stage passes depends on where it ends up, so this starts from the last sample.
+        for _ in 0..2 {
+            let passes = self.now.map(passes);
+            let stage: [f32; 4] = std::array::from_fn(|n| 1.0 / (1.0 + g * passes[n + 1]));
+            let (mut rest, mut through) = (0.0, 1.0);
+            for n in 0..4 {
+                rest = stage[n] * (self.memory[n] + g * passes[n] * rest);
+                through *= stage[n] * g * passes[n];
+            }
+            self.now[0] = x - back * (rest + through * x) / (1.0 + back * through);
+            for n in 0..4 {
+                self.now[n + 1] = stage[n] * (self.memory[n] + g * passes[n] * self.now[n]);
+            }
+        }
+        for (memory, out) in self.memory.iter_mut().zip(&self.now[1..]) {
+            *memory = 2.0 * out - *memory;
+        }
+        let [x, a, b, c, d] = self.now.map(|x| x * passes(x));
+        Filtered {
+            low: self.now[4] - LEAN / (1.0 + back),
+            band: 3.0 * (b - 2.0 * c + d),
+            high: x - 4.0 * a + 6.0 * b - 4.0 * c + d,
+        }
+    }
+}
+
+/// `tanh(x) / x`: the share of a voltage that a pair of transistors passes.
+fn passes(x: f32) -> f32 {
+    let a = x * x;
+    let near = ((a + 105.0) * a + 945.0) / ((15.0 * a + 420.0) * a + 945.0);
+    near.min(1.0 / (x.abs() + 1e-9))
+}
+
+/// Runs what bends a sound at four times the rate, so the overtones it adds do not fold back
+/// into hearing as grit.
+pub struct Oversampled {
+    rise: [[f32; Self::LATE + 1]; Self::TIMES],
+    fall: [f32; Self::TAPS],
+    slow: [f32; 2 * (Self::LATE + 1)],
+    slow_at: usize,
+    fast: [f32; 2 * Self::TAPS],
+    fast_at: usize,
+}
+
+impl Oversampled {
+    /// How many samples later the sound comes out.
+    pub const LATE: usize = 32;
+    /// How many times `bend` runs for each sample, so the rate it works at.
+    pub const TIMES: usize = 4;
+    const TAPS: usize = Self::LATE * Self::TIMES + 1;
+
+    pub fn next(&mut self, x: f32, mut bend: impl FnMut(f32) -> f32) -> f32 {
+        const SLOW: usize = Oversampled::LATE + 1;
+        self.slow_at = (self.slow_at + SLOW - 1) % SLOW;
+        self.slow[self.slow_at] = x;
+        self.slow[self.slow_at + SLOW] = x;
+        let mut out = 0.0;
+        for (part, rise) in self.rise.iter().enumerate() {
+            let x = dot(rise, &self.slow[self.slow_at..]);
+            self.fast_at = (self.fast_at + Self::TAPS - 1) % Self::TAPS;
+            let bent = bend(x);
+            self.fast[self.fast_at] = bent;
+            self.fast[self.fast_at + Self::TAPS] = bent;
+            if part == 0 {
+                out = dot(&self.fall, &self.fast[self.fast_at..]);
+            }
+        }
+        out
+    }
+}
+
+impl Default for Oversampled {
+    fn default() -> Self {
+        // A lowpass just under hearing: a sinc in a Kaiser window.
+        let bessel = |x: f32| {
+            let mut term = 1.0;
+            1.0 + (1..24)
+                .map(|n| {
+                    term *= (0.5 * x / n as f32).powi(2);
+                    term
+                })
+                .sum::<f32>()
+        };
+        let middle = (Self::TAPS / 2) as f32;
+        let mut fall: [f32; Self::TAPS] = std::array::from_fn(|i| {
+            let x = (i as f32 - middle) * PI * 0.98 / Self::TIMES as f32;
+            let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+            let along = (i as f32 - middle) / (middle + 1.0);
+            sinc * bessel(7.5 * (1.0 - along * along).sqrt())
+        });
+        let sum: f32 = fall.iter().sum();
+        fall.iter_mut().for_each(|tap| *tap /= sum);
+        Self {
+            rise: std::array::from_fn(|part| {
+                std::array::from_fn(|i| {
+                    Self::TIMES as f32 * fall.get(i * Self::TIMES + part).unwrap_or(&0.0)
+                })
+            }),
+            fall,
+            slow: [0.0; 2 * (Self::LATE + 1)],
+            slow_at: 0,
+            fast: [0.0; 2 * Self::TAPS],
+            fast_at: 0,
+        }
+    }
+}
+
+/// The sum of the products, four at a time.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let (fours, rest) = a.as_chunks::<4>();
+    let mut sums = [0.0; 4];
+    for (a, b) in fours.iter().zip(b.as_chunks::<4>().0) {
+        for i in 0..4 {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    let end = 4 * fours.len();
+    sums.iter().sum::<f32>() + rest.iter().zip(&b[end..]).map(|(a, b)| a * b).sum::<f32>()
 }

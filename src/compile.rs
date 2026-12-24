@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TARGET: &str = "wasm32-unknown-unknown";
-const SDK_RUST: &str = include_str!("../sdk/block.rs");
+pub const SDK_RUST: &str = include_str!("../sdk/block.rs");
 const SDK_C: &str = include_str!("../sdk/block.h");
 
 /// `work` is a folder for what is made on the way.
