@@ -9,7 +9,8 @@ const char *EXPORT(describe)(void) {
            "inputs 0\n"
            "param gate 0 0 1 on 1 while the note is held\n"
            "param freq 440 20 20000 Hz Pitch\n"
-           "param velocity 0.8 0 1 ratio How hard the note is played\n";
+           "param velocity 0.8 0 1 ratio How hard the note is played\n"
+           "start far velocity=0.2 A sound to start from: settings, then what it is like\n";
 }
 
 float *EXPORT(prepare)(float new_rate) {

@@ -41,6 +41,7 @@ macro_rules! block {
         $(voices: $voices:literal,)?
         $(latency_ms: $latency:literal,)?
         params: { $($name:ident: $default:literal in $min:literal..=$max:literal, $unit:ident, $doc:literal;)* }
+        $(starts: { $($start:ident: $settings:literal, $sound:literal;)* })?
     ) => {
         pub const INPUTS: usize = $inputs;
 
@@ -76,6 +77,7 @@ macro_rules! block {
                 $("latency_ms ", $latency, "\n",)?
                 $("param ", stringify!($name), " ", $default, " ", $min, " ", $max, " ",
                     stringify!($unit), " ", $doc, "\n",)*
+                $($("start ", stringify!($start), " ", $settings, " ", $sound, "\n",)*)?
                 "\0"
             ).as_ptr()
         }
@@ -113,6 +115,16 @@ pub fn glide_hz(hz: f32, rate: f32) -> f32 {
 
 pub fn mix(a: f32, b: f32, amount: f32) -> f32 {
     a + (b - a) * amount
+}
+
+/// The sine of a phase in turns, without a branch so many go at once.
+pub fn sine(turns: f32) -> f32 {
+    let phase = turns + 0.25;
+    let x = std::f32::consts::TAU * (0.25 - (phase - phase.floor() - 0.5).abs());
+    let square = x * x;
+    x * (1.0
+        - square
+            * (1.0 / 6.0 - square * (1.0 / 120.0 - square * (1.0 / 5040.0 - square / 362_880.0))))
 }
 
 /// White noise from -1 to 1, the same on every run.
@@ -172,19 +184,19 @@ pub struct Filter {
     b: f32,
 }
 
-pub struct Filtered {
-    pub low: f32,
-    pub band: f32,
-    pub high: f32,
+pub struct Filtered<T = f32> {
+    pub low: T,
+    pub band: T,
+    pub high: T,
 }
 
 /// What a `Filter` or a `Ladder` needs of its cutoff and resonance. One serves several.
 #[derive(Clone, Copy)]
 pub struct Tuning {
-    g: f32,
+    pub g: f32,
     k: f32,
     a: f32,
-    resonance: f32,
+    pub resonance: f32,
 }
 
 impl Tuning {
@@ -213,51 +225,91 @@ impl Filter {
 /// row, and the last one back into the first. A sound over about 0.3 bends in each of them, which
 /// is its warmth. From a resonance of 0.95 it sings by itself. Run it `Oversampled`.
 #[derive(Clone, Copy, Default)]
-pub struct Ladder {
-    memory: [f32; 4],
-    /// What went into the first stage, and what came out of each.
-    now: [f32; 5],
-}
+pub struct Ladder(Ladders<1>);
 
 impl Ladder {
     pub fn next(&mut self, x: f32, tuning: &Tuning) -> Filtered {
+        let Filtered { low: [low], band: [band], high: [high] } =
+            self.0.next([x], [tuning.g], [tuning.resonance]);
+        Filtered { low, band, high }
+    }
+}
+
+/// Ladders side by side, for the notes of an instrument: four cost little more than one, as
+/// each waits for itself. `g` and `resonance` are those of a `Tuning`, and can glide.
+#[derive(Clone, Copy)]
+pub struct Ladders<const N: usize> {
+    memory: [[f32; N]; 4],
+    /// What went into the first stage, and what came out of each.
+    now: [[f32; N]; 5],
+}
+
+impl<const N: usize> Default for Ladders<N> {
+    fn default() -> Self {
+        Self { memory: [[0.0; N]; 4], now: [[0.0; N]; 5] }
+    }
+}
+
+impl<const N: usize> Ladders<N> {
+    pub fn clear(&mut self, ladder: usize) {
+        self.memory.iter_mut().chain(&mut self.now).for_each(|stage| stage[ladder] = 0.0);
+    }
+
+    pub fn next(&mut self, x: [f32; N], g: [f32; N], resonance: [f32; N]) -> Filtered<[f32; N]> {
         // No two transistors are the same, so it leans to one side: that gives the even overtones.
         const LEAN: f32 = 0.05;
-        let g = tuning.g;
-        let back = 4.3 * tuning.resonance;
+        let each = |value: &dyn Fn(usize) -> f32| -> [f32; N] { std::array::from_fn(value) };
+        let back = each(&|i| 4.3 * resonance[i]);
         // It loses its lows as it peaks. This gives half of that back.
-        let x = x * (1.0 + back).sqrt() + LEAN;
+        let x = each(&|i| x[i] * (1.0 + back[i]).sqrt() + LEAN);
         // What a stage passes depends on where it ends up, so this starts from the last sample.
         for _ in 0..2 {
-            let passes = self.now.map(passes);
-            let stage: [f32; 4] = std::array::from_fn(|n| 1.0 / (1.0 + g * passes[n + 1]));
-            let (mut rest, mut through) = (0.0, 1.0);
+            let passes = self.now.map(|now| now.map(passes));
+            let stage: [[f32; N]; 4] =
+                std::array::from_fn(|n| each(&|i| 1.0 / (1.0 + g[i] * passes[n + 1][i])));
+            let (mut rest, mut through) = ([0.0; N], [1.0; N]);
             for n in 0..4 {
-                rest = stage[n] * (self.memory[n] + g * passes[n] * rest);
-                through *= stage[n] * g * passes[n];
+                for i in 0..N {
+                    rest[i] = stage[n][i] * (self.memory[n][i] + g[i] * passes[n][i] * rest[i]);
+                    through[i] *= stage[n][i] * g[i] * passes[n][i];
+                }
             }
-            self.now[0] = x - back * (rest + through * x) / (1.0 + back * through);
+            self.now[0] = each(&|i| {
+                x[i] - back[i] * (rest[i] + through[i] * x[i]) / (1.0 + back[i] * through[i])
+            });
             for n in 0..4 {
-                self.now[n + 1] = stage[n] * (self.memory[n] + g * passes[n] * self.now[n]);
+                for i in 0..N {
+                    self.now[n + 1][i] =
+                        stage[n][i] * (self.memory[n][i] + g[i] * passes[n][i] * self.now[n][i]);
+                }
             }
         }
-        for (memory, out) in self.memory.iter_mut().zip(&self.now[1..]) {
-            *memory = 2.0 * out - *memory;
+        for n in 0..4 {
+            for i in 0..N {
+                self.memory[n][i] = 2.0 * self.now[n + 1][i] - self.memory[n][i];
+            }
         }
-        let [x, a, b, c, d] = self.now.map(|x| x * passes(x));
+        let [x, a, b, c, d] = self.now.map(|now| now.map(bend));
         Filtered {
-            low: self.now[4] - LEAN / (1.0 + back),
-            band: 3.0 * (b - 2.0 * c + d),
-            high: x - 4.0 * a + 6.0 * b - 4.0 * c + d,
+            low: each(&|i| self.now[4][i] - LEAN / (1.0 + back[i])),
+            band: each(&|i| 3.0 * (b[i] - 2.0 * c[i] + d[i])),
+            high: each(&|i| x[i] - 4.0 * a[i] + 6.0 * b[i] - 4.0 * c[i] + d[i]),
         }
     }
+}
+
+/// How a circuit gives way as it is pushed: close to `tanh`.
+pub fn bend(x: f32) -> f32 {
+    x * passes(x)
 }
 
 /// `tanh(x) / x`: the share of a voltage that a pair of transistors passes.
 fn passes(x: f32) -> f32 {
     let a = x * x;
     let near = ((a + 105.0) * a + 945.0) / ((15.0 * a + 420.0) * a + 945.0);
-    near.min(1.0 / (x.abs() + 1e-9))
+    // `min` is a call, which keeps the samples from going four at a time.
+    let far = 1.0 / (x.abs() + 1e-9);
+    if near < far { near } else { far }
 }
 
 /// Runs what bends a sound at four times the rate, so the overtones it adds do not fold back

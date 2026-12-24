@@ -63,16 +63,6 @@ struct Moment {
     rough: Each,
 }
 
-/// The sine of a phase in turns, without a branch so all players go at once.
-fn sine(turns: f32) -> f32 {
-    let phase = turns + 0.25;
-    let x = std::f32::consts::TAU * (0.25 - (phase - phase.floor() - 0.5).abs());
-    let square = x * x;
-    x * (1.0
-        - square
-            * (1.0 / 6.0 - square * (1.0 / 120.0 - square * (1.0 / 5040.0 - square / 362_880.0))))
-}
-
 impl Horn {
     fn new(rate: f32) -> Self {
         Self { rate, chairs: std::array::from_fn(Chair::new), bells: Default::default() }

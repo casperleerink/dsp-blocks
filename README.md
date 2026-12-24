@@ -18,7 +18,7 @@ A block is one `.wasm` file that imports nothing and exports its `memory` and th
 
 | Function | |
 | --- | --- |
-| `describe() -> pointer` | What it does, its sound inputs and its settings, as lines of text |
+| `describe() -> pointer` | What it does, its sound inputs, its settings and sounds to start from, as lines of text |
 | `prepare(sample rate) -> pointer` | Resets it. Gives rows of 128 floats: left and right of each input, left and right of the output, then one row per setting, then those of the voices |
 | `process()` | Makes the next 128 samples |
 

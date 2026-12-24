@@ -177,6 +177,12 @@ fn info(block: &Block) -> Result<()> {
     let first = description.params.iter().find(|param| param.name != "gate");
     let setting = first.map_or(String::new(), |param| format!(" {}={}", param.name, param.default));
     println!("\n  dsp run {}{sounds}{notes}{setting} -o out.wav", block.name);
+    if !description.starts.is_empty() {
+        println!("\nSounds to start from. Change them until they are yours:");
+    }
+    for start in &description.starts {
+        println!("\n  {}: {}\n    {}", start.name, start.about, start.settings.join(" "));
+    }
     Ok(())
 }
 
