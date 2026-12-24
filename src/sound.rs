@@ -1,5 +1,6 @@
 //! A stereo sound in memory, and its WAV file.
 
+use std::f64::consts::PI;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -50,6 +51,37 @@ impl Sound {
         }
     }
 
+    /// The same sound with another number of samples per second.
+    pub fn at_rate(self, rate: u32) -> Self {
+        if self.rate == rate {
+            return self;
+        }
+        const REACH: f64 = 32.0;
+        let step = f64::from(self.rate) / f64::from(rate);
+        // Going down, what does not fit under the new rate has to go.
+        let cut = (1.0 / step).min(1.0) * 0.97;
+        let length = (self.len() as f64 / step).ceil() as usize;
+        let sides = self.sides.map(|side| {
+            (0..length)
+                .map(|i| {
+                    let at = i as f64 * step;
+                    let from = (at - REACH / cut).ceil().max(0.0) as usize;
+                    let to = ((at + REACH / cut) as usize + 1).min(side.len());
+                    (from..to)
+                        .map(|from| {
+                            let away = (from as f64 - at) * cut;
+                            let wave =
+                                if away == 0.0 { 1.0 } else { (PI * away).sin() / (PI * away) };
+                            let window = 0.5 + 0.5 * (PI * away / REACH).cos();
+                            f64::from(side[from]) * wave * window * cut
+                        })
+                        .sum::<f64>() as f32
+                })
+                .collect()
+        });
+        Self { rate, sides }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         (|| {
             let mut reader = WavReader::open(path)?;
@@ -84,5 +116,24 @@ impl Sound {
             writer.write_sample(*right)?;
         }
         Ok(writer.finalize()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_rate_keeps_the_sound_and_adds_none() {
+        let tone = |rate: u32, hz: f64| -> Vec<f32> {
+            let turn = 2.0 * PI * hz / f64::from(rate);
+            (0..rate / 4).map(|i| (f64::from(i) * turn).sin() as f32).collect()
+        };
+        let sound = Sound { rate: 96000, sides: [tone(96000, 5000.0), tone(96000, 30000.0)] };
+        let [kept, gone] = sound.at_rate(44100).sides;
+        for (i, x) in tone(44100, 5000.0).iter().enumerate().skip(200).take(10000) {
+            assert!((kept[i] - x).abs() < 1e-3, "{} is not {x}", kept[i]);
+            assert!(gone[i].abs() < 1e-3, "{} above what it can hold", gone[i]);
+        }
     }
 }

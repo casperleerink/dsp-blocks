@@ -19,6 +19,10 @@
 //   brass.connect(space);
 //   // Any setting can move within the note: [[seconds, value], ...] from its start.
 //   brass.note({ at: context.currentTime + 1, length: 2, freq: [[0, 220], [0.1, 247]], velocity: 0.8 });
+//
+//   // A sound that goes in from the first moment, here an impulse response as input 1.
+//   const wav = await fetch("hall.wav").then((response) => response.arrayBuffer());
+//   const hall = convolution.node({ mix: 0.3 }, { 1: await context.decodeAudioData(wav) });
 
 /** Loads a block once per context. `url` is its .wasm. */
 export async function loadBlock(context, url) {
@@ -33,8 +37,11 @@ export async function loadBlock(context, url) {
   await context.audioWorklet.addModule(script);
   URL.revokeObjectURL(script);
 
-  /** The block as an AudioWorkletNode, until you disconnect it. Settings left out keep their default. */
-  const node = (settings = {}, once = false) => {
+  /**
+   * The block as an AudioWorkletNode, until you disconnect it. Settings left out keep their default.
+   * `sounds` are AudioBuffers by input, which start with the block, in place of what is connected.
+   */
+  const node = (settings = {}, sounds = {}, once = false) => {
     for (const setting of Object.keys(settings)) {
       if (!params.some((param) => param.name === setting)) {
         throw new Error(`${url} has no "${setting}". It has: ${params.map((param) => param.name).join(", ")}`);
@@ -44,7 +51,7 @@ export async function loadBlock(context, url) {
       numberOfInputs: inputs,
       outputChannelCount: [2],
       parameterData: settings,
-      processorOptions: { wasm, once },
+      processorOptions: { wasm, once, sounds: Object.entries(sounds).map(sides) },
     });
     if (voices > 0) made.note = player(context, made, voices, settings);
     return made;
@@ -52,7 +59,7 @@ export async function loadBlock(context, url) {
 
   /** Plays one note of an instrument, `length` seconds from the time `at`. */
   const play = ({ at = context.currentTime, length = 0.2, ...settings } = {}) => {
-    const note = node(settings, true);
+    const note = node(settings, {}, true);
     note.parameters.get("gate").setValueAtTime(1, at).setValueAtTime(0, at + length);
     return note;
   };
@@ -61,6 +68,12 @@ export async function loadBlock(context, url) {
 }
 
 let loaded = 0;
+
+/** The input a sound goes to, and its left and right. */
+function sides([input, buffer]) {
+  const right = Math.min(1, buffer.numberOfChannels - 1);
+  return [Number(input), [buffer.getChannelData(0), buffer.getChannelData(right)]];
+}
 
 /** Gives each note the voice that has been free for longest, or takes the one that ends first. */
 function player(context, node, voices, settings) {
@@ -139,25 +152,31 @@ function worklet({ name, inputs, params, quiet }) {
         automationRate: "a-rate",
       }));
 
-      constructor({ processorOptions: { wasm, once } }) {
+      constructor({ processorOptions: { wasm, once, sounds } }) {
         super();
         this.block = new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports;
         this.at = this.block.prepare(sampleRate);
         this.once = once;
+        this.sounds = new Map(sounds);
+        this.frame = 0;
         this.played = false;
         this.silent = 0;
       }
 
-      process(sounds, [output], values) {
+      process(connected, [output], values) {
         const rows = this.view();
         for (let input = 0; input < inputs; input++) {
+          const own = this.sounds.get(input);
           for (let side = 0; side < 2; side++) {
             const start = (input * 2 + side) * FRAMES;
-            const sound = sounds[input][side] ?? sounds[input][0];
+            const sound = own
+              ? own[side].subarray(this.frame, this.frame + FRAMES)
+              : (connected[input][side] ?? connected[input][0]);
+            rows.fill(0, start, start + FRAMES);
             if (sound) rows.set(sound, start);
-            else rows.fill(0, start, start + FRAMES);
           }
         }
+        this.frame += FRAMES;
         let row = (inputs * 2 + 2) * FRAMES;
         for (const { name } of params) {
           const value = values[name];

@@ -53,6 +53,32 @@ After each part and after the mix, run `dsp measure` and look at the `--image`. 
 - The end. A `fastest fall` of 10 dB or more in a second sounds cut off. Let the last sound ring, with nothing new after it.
 - Loudness. Compare two versions at the same loudness, as the louder one always seems better.
 
+## A real place, or inside an object
+
+`convolution` puts a sound in a place by its impulse response, a WAV file: what you would hear there after one perfect click.
+
+```sh
+dsp run place length=60 width=28 height=24 distance=18 decay=3.2 -o hall.wav     # make one, of any size in metres
+dsp impulse church-recording.wav -o church.wav                                   # clean a recorded one: always do this
+dsp run convolution drums.wav church.wav mix=0.4 -o wet.wav
+```
+
+- Think of real numbers: how big it is, how long it rings, what the walls are of. `dsp info place` helps. Then vary what no real place could: a cathedral of 20 s, a room of glass, a jar of 20 cm.
+- Anything that rings is one: a knock on a barrel, a hit of `drum`, a chord that dies. Put it through `dsp impulse`, which also makes it longer with `--stretch`.
+- A place in a place: `dsp run convolution jar.wav hall.wav mix=1 movement=0 -o jar-in-hall.wav` is an impulse response too.
+- `mix=0.2` to `0.5` is a sound in a place, `mix=1` is inside an object. All parts of a piece in one place belong together.
+
+Recorded ones that are free. Read the licence of each file again before you ship it:
+
+| Where | In a commercial game | Sharing the file | Credit |
+| --- | --- | --- | --- |
+| [OpenAIR](https://webfiles.york.ac.uk/OPENAIR/IRs/): cathedrals, mausoleums, caves, forests. Take one from a `stereo` folder. The licence is at the end of its page on openair.hosted.york.ac.uk, mostly CC BY 4.0 | Yes | Yes | Required, and say you changed it |
+| [Sonic Palimpsest](https://research.kent.ac.uk/sonic-palimpsest/impulse-responses/): a submarine, a warship, a ropery. CC BY 4.0 | Yes | Yes | Required, and say you changed it |
+| [Freesound](https://freesound.org), search "impulse response" | CC0 and Attribution: yes. NonCommercial: no | The same | Not for CC0 |
+| [Zenodo](https://zenodo.org), search "room impulse response" | CC BY: yes. NC: no | The same | Required |
+| [Voxengo](https://www.voxengo.com/impulses/): 38 modelled places | Only in finished sounds | Only the whole pack, unchanged and free | No |
+| [EchoThief](https://www.echothief.com): 115 caves, tunnels, bridges | Ask first. It allows sounds made with it, and sells commercial licences | No | Ask |
+
 ## A block of your own
 
 Only for a sound that must also play live in a browser, or that others should use. For a file, a script that writes a WAV is just as good.

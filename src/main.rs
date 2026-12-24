@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 
 mod compile;
 mod host;
+mod impulse;
 mod measure;
 mod render;
 mod sound;
@@ -47,6 +48,16 @@ enum Command {
         /// Also draw the waveform and spectrogram of the first sound to this PNG
         #[arg(long)]
         image: Option<PathBuf>,
+    },
+    /// Make a clean impulse response, for `convolution`, of a recording of one or of anything that
+    /// rings: no silence before it, no noise in its tail, and as loud as any other
+    Impulse {
+        recording: PathBuf,
+        /// How many times as long it rings
+        #[arg(long, default_value_t = 1.0)]
+        stretch: f32,
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Start a block of your own, from a file that already works: name.rs or name.c
     New { source: PathBuf },
@@ -131,6 +142,15 @@ fn run(command: Command) -> Result<()> {
             }
             Ok(())
         }
+        Command::Impulse { recording, stretch, out } => {
+            ensure!((0.1..=10.0).contains(&stretch), "--stretch is from 0.1 to 10");
+            let sound = Sound::read(&recording)?;
+            ensure!(sound.peak() > 0.0, "{} is silent", recording.display());
+            let (response, found) = impulse::clean(&sound, stretch);
+            save(&response, &out)?;
+            print!("{found}");
+            Ok(())
+        }
         Command::New { source } => new(&source),
         Command::Kit => {
             print!("{}", compile::SDK_RUST);
@@ -176,10 +196,7 @@ impl Run {
             sounds.len()
         );
         let rate = sounds.first().map_or(self.rate, |sound| sound.rate);
-        ensure!(
-            sounds.iter().all(|sound| sound.rate == rate),
-            "the sounds are not at one sample rate"
-        );
+        let sounds: Vec<_> = sounds.into_iter().map(|sound| sound.at_rate(rate)).collect();
 
         let mut values = vec![None; description.params.len()];
         for setting in settings {
