@@ -3,6 +3,7 @@
 //
 //   import { loadBlock } from "./dsp-blocks.js";
 //   const context = new AudioContext(); // after a click: browsers block sound before one
+//   const tone = await loadBlock(context, "tone.wasm");
 //   const horn = await loadBlock(context, "horn.wasm");
 //   const reverb = await loadBlock(context, "reverb.wasm");
 //
@@ -11,12 +12,13 @@
 //   space.parameters.get("mix").linearRampToValueAtTime(0.6, context.currentTime + 2);
 //
 //   // One note or hit, which cleans up after itself.
-//   horn.play({ freq: 440, length: 0.2 }).connect(space);
+//   tone.play({ freq: 440, length: 0.2 }).connect(space);
 //
 //   // A block with `voices` is one node that hears all notes.
-//   const choir = harmonizer.node();
+//   const brass = horn.node({ players: 6 });
+//   brass.connect(space);
 //   // Any setting can move within the note: [[seconds, value], ...] from its start.
-//   choir.note({ at: context.currentTime + 1, length: 2, freq: [[0, 220], [0.1, 247]], velocity: 0.8 });
+//   brass.note({ at: context.currentTime + 1, length: 2, freq: [[0, 220], [0.1, 247]], velocity: 0.8 });
 
 /** Loads a block once per context. `url` is its .wasm. */
 export async function loadBlock(context, url) {

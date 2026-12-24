@@ -13,6 +13,7 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 dsp run harmonizer voice.wav --notes chords.json width=1 -o choir.wav           # an effect that hears notes
 dsp run reverb choir.wav size=0.7 mix=0.3 -o wet.wav                             # an effect
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
+dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
 dsp run compressor pad.wav kick.wav key=1 threshold=-30 -o ducked.wav            # the kick pushes the pad down
 dsp run reverb hit.wav mix=0:0,2:1 -o away.wav                                   # a setting that moves: seconds:value
