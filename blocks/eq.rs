@@ -347,4 +347,3 @@ fn forget(samples: &mut [f32], oldest: usize) {
     let end = samples.len() - oldest;
     samples[end..].fill(0.0);
 }
-use std::arch::wasm32::*;
