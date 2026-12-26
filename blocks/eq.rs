@@ -2,13 +2,11 @@ use block::*;
 
 block! {
     Eq,
-    about: "Sets the balance of a sound in the bands of `dsp measure`. And it listens: it takes down what is harsh or muddy only while it is, and steps aside for a second sound, only where and while that one plays.",
+    about: "Sets the balance of a sound in the bands of `dsp measure`. And it makes room for a second sound, only where and while that one would be covered: a pad under a lead, music under a voice.",
     inputs: 2,
     latency_ms: 10,
     params: {
-        harsh: 0.0 in 0.0..=24.0, dB, "Takes down what stings from 2 to 10 kHz, while it does, by at most this. 6 for a mix, 12 for a part that hurts";
-        mud: 0.0 in 0.0..=24.0, dB, "The same for what clouds, from 150 to 500 Hz";
-        room: 0.0 in 0.0..=24.0, dB, "Makes room for the second input by at most this: a pad under a lead 6, music under a voice 9";
+        room: 0.0 in 0.0..=24.0, dB, "Makes room for the second input, by at most this. 6 for a lead, 9 for a voice";
         sub: 0.0 in -48.0..=24.0, dB, "20 to 60 Hz";
         bass: 0.0 in -48.0..=24.0, dB, "60 to 200 Hz";
         low_mid: 0.0 in -48.0..=24.0, dB, "200 to 500 Hz: body";
@@ -46,8 +44,6 @@ struct Eq {
     points: Vec<Point>,
     /// The place of each frequency of the curve between two points.
     places: Vec<(usize, f32)>,
-    harsh: Fault,
-    mud: Fault,
     aside: Vec<f32>,
     /// The curve in dB at each point, and the filter with that curve.
     curve: Vec<f32>,
@@ -116,8 +112,6 @@ impl Eq {
                 Ear::new(size / 4, quick, &points[quick..], rate),
             ],
             loud: std::array::from_fn(|_| vec![0.0; count]),
-            harsh: Fault::new(&points, [1700.0, 2600.0, 9000.0, 15000.0], [200.0, 2000.0]),
-            mud: Fault::new(&points, [120.0, 180.0, 400.0, 600.0], [500.0, 3000.0]),
             aside: vec![0.0; count],
             curve: vec![0.0; count],
             filter: vec![0.0; size + 2],
@@ -173,11 +167,13 @@ impl Eq {
         for (curve, point) in self.curve.iter_mut().zip(&self.points) {
             *curve = bands.iter().zip(point.bands).map(|(db, share)| db * share).sum();
         }
-        let (harsh, mud, room) = (params.harsh[0], params.mud[0], params.room[0]);
-        for (input, on) in [harsh + mud + room > 0.0, room > 0.0].into_iter().enumerate() {
+        let room = params.room[0];
+        if room > 0.0 {
             let slow = usize::from(self.steps % SLOW != 0);
-            for ear in self.ears[slow..].iter_mut().filter(|_| on) {
-                ear.hear(&self.heard[input], &mut self.loud[input]);
+            for ear in &mut self.ears[slow..] {
+                for (heard, loud) in self.heard.iter().zip(&mut self.loud) {
+                    ear.hear(heard, loud);
+                }
             }
         }
         self.steps += 1;
@@ -199,13 +195,9 @@ impl Eq {
             let hope = (2.0 - covered / room.max(0.01)).clamp(0.0, 1.0);
             follow(aside, there * hope * at_most(room, covered), speeds);
         }
-        self.harsh.find(&sound, harsh, seconds);
-        self.mud.find(&sound, mud, seconds);
-        for (cuts, spread) in [(&self.harsh.cuts, 1), (&self.mud.cuts, 4), (&self.aside, 2)] {
-            for (i, curve) in self.curve.iter_mut().enumerate() {
-                let near = &cuts[i.saturating_sub(spread)..(i + spread + 1).min(cuts.len())];
-                *curve -= near.iter().sum::<f32>() / near.len() as f32;
-            }
+        for (i, curve) in self.curve.iter_mut().enumerate() {
+            let near = &self.aside[i.saturating_sub(2)..(i + 3).min(self.aside.len())];
+            *curve -= near.iter().sum::<f32>() / near.len() as f32;
         }
     }
 
@@ -224,9 +216,10 @@ impl Eq {
         let (level, turn) = self.spectrum.split_at(half + 1);
         let (re, im) = self.filter.split_at_mut(half + 1);
         for (((re, im), level), turn) in re.iter_mut().zip(im).zip(level).zip(turn) {
-            let (sin, cos) = turn.sin_cos();
+            let turns = turn / std::f32::consts::TAU;
+            (*re, *im) = (sine(turns + 0.25), sine(turns));
             let level = level.exp();
-            (*re, *im) = (level * cos, level * sin);
+            (*re, *im) = (*re * level, *im * level);
         }
     }
 
@@ -308,50 +301,6 @@ impl Ear {
     }
 }
 
-/// Something that can be too much somewhere, next to the sound around it.
-struct Fault {
-    zone: Vec<f32>,
-    around: Vec<f32>,
-    /// How loud it is around it, as power.
-    body: f32,
-    cuts: Vec<f32>,
-}
-
-impl Fault {
-    /// `zone` is where it starts, is all there, starts to end and has ended. All in Hz.
-    fn new(points: &[Point], zone: [f32; 4], around: [f32; 2]) -> Self {
-        let along = |hz: f32, from: f32, to: f32| smooth((hz / from).ln() / (to / from).ln());
-        let share = |weights: Vec<f32>| {
-            let sum: f32 = weights.iter().sum();
-            weights.into_iter().map(|weight| weight / sum).collect()
-        };
-        let there = |p: &Point| along(p.hz, zone[0], zone[1]) * (1.0 - along(p.hz, zone[2], zone[3]));
-        let near = |p: &Point| f32::from(p.hz > around[0] && p.hz < around[1]);
-        Self {
-            zone: points.iter().map(there).collect(),
-            around: share(points.iter().map(near).collect()),
-            body: 0.0,
-            cuts: vec![0.0; points.len()],
-        }
-    }
-
-    fn find(&mut self, sound: &[f32], most: f32, seconds: f32) {
-        let power = |db: f32| 10f32.powf(db / 10.0);
-        let around: f32 = sound.iter().zip(&self.around).map(|(db, share)| share * power(*db)).sum();
-        let whole: f32 = self.zone.iter().sum();
-        let itself: f32 =
-            sound.iter().zip(&self.zone).map(|(db, share)| share * power(*db)).sum::<f32>() / whole;
-        // A sound with nothing around it, as a cymbal alone, is only next to itself.
-        let body = around.max(0.25 * itself);
-        follow(&mut self.body, body, [glide(0.02, 1.0 / seconds), glide(0.8, 1.0 / seconds)]);
-        let even = 10.0 * (self.body + NOTHING).log10();
-        let speeds = [glide(0.008, 1.0 / seconds), glide(0.1, 1.0 / seconds)];
-        for ((cut, zone), db) in self.cuts.iter_mut().zip(&self.zone).zip(sound) {
-            follow(cut, zone * at_most(most, db - even - 1.0), speeds);
-        }
-    }
-}
-
 /// How far to go down for what is `over`: firmly at first, then less and less, never past `most`.
 fn at_most(most: f32, over: f32) -> f32 {
     if most <= 0.0 { 0.0 } else { most * (1.0 - (-2.0 * above(over) / most).exp()) }
@@ -398,3 +347,4 @@ fn forget(samples: &mut [f32], oldest: usize) {
     let end = samples.len() - oldest;
     samples[end..].fill(0.0);
 }
+use std::arch::wasm32::*;

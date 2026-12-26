@@ -1,6 +1,7 @@
 //! What a block written in Rust is made with. `block!` declares it, and gives `Params`, with one
 //! row of values per setting, and `INPUTS`.
 
+use std::arch::wasm32::*;
 use std::cell::UnsafeCell;
 use std::f32::consts::PI;
 
@@ -386,12 +387,12 @@ impl Default for Oversampled {
     }
 }
 
-/// The transform of real sounds of `size` samples, a power of two. A spectrum is `size + 2` long: the
-/// real parts, then the imaginary parts.
+/// The Fourier transform of a real sound. A spectrum is `size / 2 + 1` real parts, then as many
+/// imaginary parts.
 pub struct Fft {
     half: usize,
     /// The cosine and sine of each part of a turn.
-    turns: Vec<(f32, f32)>,
+    turns: [Vec<f32>; 2],
     now: [Vec<f32>; 2],
     next: [Vec<f32>; 2],
 }
@@ -402,7 +403,7 @@ impl Fft {
         let half = size / 2;
         Self {
             half,
-            turns: (0..=half).map(|i| (turn(i).cos() as f32, turn(i).sin() as f32)).collect(),
+            turns: [f64::cos, f64::sin].map(|f| (0..size).map(|i| f(turn(i)) as f32).collect()),
             now: [vec![0.0; half], vec![0.0; half]],
             next: [vec![0.0; half], vec![0.0; half]],
         }
@@ -411,21 +412,24 @@ impl Fft {
     /// The spectrum of two halves of a sound, one after the other.
     pub fn forward(&mut self, sound: [&[f32]; 2], spectrum: &mut [f32]) {
         let half = self.half;
-        for (part, sound) in sound.iter().enumerate() {
-            for (i, pair) in sound.as_chunks::<2>().0.iter().enumerate() {
-                self.now[0][part * half / 2 + i] = pair[0];
-                self.now[1][part * half / 2 + i] = pair[1];
-            }
+        let [re, im] = &mut self.now;
+        let pairs = sound.iter().flat_map(|sound| sound.as_chunks::<2>().0);
+        for ((re, im), pair) in re.iter_mut().zip(im).zip(pairs) {
+            (*re, *im) = (pair[0], pair[1]);
         }
         self.run();
-        let (re, im) = spectrum.split_at_mut(half + 1);
-        for k in 0..=half {
-            let (a, b) = (k % half, (half - k) % half);
-            let even = [self.now[0][a] + self.now[0][b], self.now[1][a] - self.now[1][b]];
-            let odd = [self.now[1][a] + self.now[1][b], self.now[0][b] - self.now[0][a]];
-            let (cos, sin) = self.turns[k];
-            re[k] = 0.5 * (even[0] + cos * odd[0] + sin * odd[1]);
-            im[k] = 0.5 * (even[1] + cos * odd[1] - sin * odd[0]);
+        let (out_re, out_im) = spectrum.split_at_mut(half + 1);
+        let [re, im] = &self.now;
+        (out_re[0], out_im[0]) = (re[0] + im[0], 0.0);
+        (out_re[half], out_im[half]) = (re[0] - im[0], 0.0);
+        let here = re[1..].iter().zip(&im[1..]);
+        let there = re[1..].iter().rev().zip(im[1..].iter().rev());
+        let turns = self.turns[0][1..].iter().zip(&self.turns[1][1..]);
+        let out = out_re[1..half].iter_mut().zip(&mut out_im[1..half]);
+        for ((((re, im), a), b), (cos, sin)) in out.zip(here).zip(there).zip(turns) {
+            let (even, odd) = ([a.0 + b.0, a.1 - b.1], [a.1 + b.1, b.0 - a.0]);
+            *re = 0.5 * (even[0] + cos * odd[0] + sin * odd[1]);
+            *im = 0.5 * (even[1] + cos * odd[1] - sin * odd[0]);
         }
     }
 
@@ -434,51 +438,130 @@ impl Fft {
         let half = self.half;
         let (re, im) = spectrum.split_at(half + 1);
         let scale = 0.5 / half as f32;
-        for k in 0..half {
-            let other = half - k;
-            let even = [re[k] + re[other], im[k] - im[other]];
-            let odd = [re[k] - re[other], im[k] + im[other]];
-            let (cos, sin) = self.turns[k];
-            let turned = [cos * odd[0] - sin * odd[1], cos * odd[1] + sin * odd[0]];
-            self.now[0][k] = (even[0] - turned[1]) * scale;
+        let here = re.iter().zip(im);
+        let there = re.iter().rev().zip(im.iter().rev());
+        let turns = self.turns[0].iter().zip(&self.turns[1]);
+        let [now_re, now_im] = &mut self.now;
+        let now = now_re.iter_mut().zip(now_im);
+        for ((((re, im), a), b), (cos, sin)) in now.zip(here).zip(there).zip(turns) {
+            let (even, odd) = ([a.0 + b.0, a.1 - b.1], [a.0 - b.0, a.1 + b.1]);
+            *re = (even[0] - cos * odd[1] - sin * odd[0]) * scale;
             // The other way around, so that the same transform goes back.
-            self.now[1][k] = -(even[1] + turned[0]) * scale;
+            *im = -(even[1] + cos * odd[0] - sin * odd[1]) * scale;
         }
         self.run();
         let start = half - sound.len() / 2;
-        for (i, pair) in sound.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            *pair = [self.now[0][start + i], -self.now[1][start + i]];
+        let now = self.now[0][start..].iter().zip(&self.now[1][start..]);
+        for (pair, (re, im)) in sound.as_chunks_mut::<2>().0.iter_mut().zip(now) {
+            *pair = [*re, -im];
         }
     }
 
-    /// Transforms `now`, by Stockham.
+    /// Transforms `now`, by Stockham: four parts into one at a time, and four numbers at once.
     fn run(&mut self) {
-        let (mut groups, mut width) = (self.half / 2, 1);
-        while groups > 0 {
-            let [re, im] = &self.now;
+        let quarter = self.half / 4;
+        let mut width = 1;
+        while width <= quarter {
+            let [now_re, now_im] = &self.now;
             let [next_re, next_im] = &mut self.next;
-            let (re, im) = (re.split_at(self.half / 2), im.split_at(self.half / 2));
-            for group in 0..groups {
-                let (cos, sin) = self.turns[group * width * 2];
-                let from = group * width..(group + 1) * width;
-                let to = group * width * 2..(group + 1) * width * 2;
-                let (sum_re, turn_re) = next_re[to.clone()].split_at_mut(width);
-                let (sum_im, turn_im) = next_im[to].split_at_mut(width);
-                let (a_re, b_re) = (&re.0[from.clone()], &re.1[from.clone()]);
-                let (a_im, b_im) = (&im.0[from.clone()], &im.1[from]);
-                for i in 0..width {
-                    let (apart_re, apart_im) = (a_re[i] - b_re[i], a_im[i] - b_im[i]);
-                    sum_re[i] = a_re[i] + b_re[i];
-                    sum_im[i] = a_im[i] + b_im[i];
-                    turn_re[i] = apart_re * cos + apart_im * sin;
-                    turn_im[i] = apart_im * cos - apart_re * sin;
+            // The numbers next to each other share a turn, but for the first time.
+            let apart = usize::from(width == 1);
+            for from in (0..quarter).step_by(width.max(4)) {
+                let turns = [1, 2, 3].map(|by| {
+                    let at = [0, 1, 2, 3].map(|lane| 2 * by * (from + apart * lane));
+                    self.turns.each_ref().map(|turns| at.map(|at| turns[at]))
+                });
+                let turns = turns.map(|turn| turn.map(|[a, b, c, d]| f32x4(a, b, c, d)));
+                for i in (from..from + width.max(4)).step_by(4) {
+                    let part = |part: usize| {
+                        let at = part * quarter + i;
+                        (load(&now_re[at..]), load(&now_im[at..]))
+                    };
+                    let (a, b, c, d) = (part(0), part(1), part(2), part(3));
+                    let (ac, across) = (add(a, c), sub(a, c));
+                    let (bd, (re, im)) = (add(b, d), sub(b, d));
+                    // A quarter of a turn back.
+                    let down = (im, f32x4_neg(re));
+                    let made = [
+                        add(ac, bd),
+                        turned(add(across, down), turns[0]),
+                        turned(sub(ac, bd), turns[1]),
+                        turned(sub(across, down), turns[2]),
+                    ];
+                    let (mut re, mut im) = (made.map(|part| part.0), made.map(|part| part.1));
+                    let (to, step) = if width == 1 {
+                        (re, im) = (across_lanes(re), across_lanes(im));
+                        (4 * i, 4)
+                    } else {
+                        (3 * from + i, width)
+                    };
+                    for part in 0..4 {
+                        store(&mut next_re[to + part * step..], re[part]);
+                        store(&mut next_im[to + part * step..], im[part]);
+                    }
                 }
             }
             std::mem::swap(&mut self.now, &mut self.next);
-            groups /= 2;
-            width *= 2;
+            width *= 4;
+        }
+        if width < self.half {
+            for now in &mut self.now {
+                let (a, b) = now.split_at_mut(width);
+                a.iter_mut().zip(b).for_each(|(a, b)| (*a, *b) = (*a + *b, *a - *b));
+            }
         }
     }
+}
+
+/// Four numbers: their real and their imaginary parts.
+type Four = (v128, v128);
+
+#[inline(always)]
+fn add(a: Four, b: Four) -> Four {
+    (f32x4_add(a.0, b.0), f32x4_add(a.1, b.1))
+}
+
+#[inline(always)]
+fn sub(a: Four, b: Four) -> Four {
+    (f32x4_sub(a.0, b.0), f32x4_sub(a.1, b.1))
+}
+
+/// Back by a turn.
+#[inline(always)]
+fn turned((re, im): Four, [cos, sin]: [v128; 2]) -> Four {
+    (
+        f32x4_add(f32x4_mul(re, cos), f32x4_mul(im, sin)),
+        f32x4_sub(f32x4_mul(im, cos), f32x4_mul(re, sin)),
+    )
+}
+
+#[inline(always)]
+fn load(from: &[f32]) -> v128 {
+    let [a, b, c, d] = *from.first_chunk().unwrap();
+    f32x4(a, b, c, d)
+}
+
+#[inline(always)]
+fn store(to: &mut [f32], x: v128) {
+    *to.first_chunk_mut().unwrap() = [
+        f32x4_extract_lane::<0>(x),
+        f32x4_extract_lane::<1>(x),
+        f32x4_extract_lane::<2>(x),
+        f32x4_extract_lane::<3>(x),
+    ];
+}
+
+/// The first of each four, then the second of each, and so on.
+#[inline(always)]
+fn across_lanes([a, b, c, d]: [v128; 4]) -> [v128; 4] {
+    let (ab, cd) = (i32x4_shuffle::<0, 4, 1, 5>(a, b), i32x4_shuffle::<0, 4, 1, 5>(c, d));
+    let (ab2, cd2) = (i32x4_shuffle::<2, 6, 3, 7>(a, b), i32x4_shuffle::<2, 6, 3, 7>(c, d));
+    [
+        i64x2_shuffle::<0, 2>(ab, cd),
+        i64x2_shuffle::<1, 3>(ab, cd),
+        i64x2_shuffle::<0, 2>(ab2, cd2),
+        i64x2_shuffle::<1, 3>(ab2, cd2),
+    ]
 }
 
 /// Adds the product of two spectra, each the real parts and the imaginary parts.
