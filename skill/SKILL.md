@@ -12,6 +12,7 @@ You write the score and the simple sounds yourself, in any language, as WAV file
 ```sh
 dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                   # many players, one hit per note
 dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
+dsp run flute --notes tune.json breath=2 -o flute.wav                             # notes that touch are slurred, a gap is a new tongue
 dsp run synth --notes lead.json solo=1 cutoff=0:600,8:3000 vibrato=13 -o lead.wav      # your own sounds, played by a hand
 dsp run reverb brass.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
