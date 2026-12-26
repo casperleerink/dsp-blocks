@@ -741,40 +741,94 @@ mod tests {
         assert!(highs.is_sorted_by(|a, b| a < b), "a higher `damp` is not brighter: {highs:?}");
     }
 
+    /// A second of tones: how high in Hz, how loud and until when in seconds.
+    fn tones(tones: &[(f64, f32, f64)]) -> Sound {
+        let mut sound = Sound::silent(RATE, RATE as usize);
+        for (i, at) in (0..RATE as usize).map(|i| (i, i as f64 / f64::from(RATE))) {
+            for (hz, level, _) in tones.iter().filter(|(.., until)| at < *until) {
+                let x = level * (at * hz * TAU).sin() as f32;
+                sound.sides.iter_mut().for_each(|side| side[i] += x);
+            }
+        }
+        sound
+    }
+
+    /// In dB, how much there is of a tone in the half second that starts at `from`.
+    fn tone(sound: &Sound, hz: f64, from: f32) -> f64 {
+        let [mut re, mut im] = [0.0; 2];
+        let half = RATE as usize / 2;
+        for (i, x) in sound.sides[0].iter().enumerate().skip(frames(from, RATE)).take(half) {
+            let (sin, cos) = (i as f64 / f64::from(RATE) * hz * TAU).sin_cos();
+            re += f64::from(*x) * cos;
+            im += f64::from(*x) * sin;
+        }
+        20.0 * (re.hypot(im) / (half / 2) as f64 + 1e-9).log10()
+    }
+
     #[test]
     fn the_filter_cuts_the_same_clean_or_analog_but_only_the_ladder_warms() {
         let filter = Block::find("filter").unwrap();
         let through = |hz: f64, level: f32, set: &[(&str, f32)]| {
-            let mut sound = Sound::silent(RATE, RATE as usize);
-            for side in &mut sound.sides {
-                for (i, x) in side.iter_mut().enumerate() {
-                    *x = level * (i as f64 / f64::from(RATE) * hz * TAU).sin() as f32;
-                }
-            }
+            let sound = tones(&[(hz, level, 1.0)]);
             whole(&filter, RATE, &[sound], &[], &values(&filter, set), None, 0.0).unwrap()
-        };
-        // In dB, how much there is of a tone.
-        let tone = |sound: &Sound, hz: f64| {
-            let [mut re, mut im] = [0.0; 2];
-            for (i, x) in sound.sides[0].iter().enumerate().skip(12_000).take(24_000) {
-                let (sin, cos) = (i as f64 / f64::from(RATE) * hz * TAU).sin_cos();
-                re += f64::from(*x) * cos;
-                im += f64::from(*x) * sin;
-            }
-            20.0 * (re.hypot(im) / 12_000.0 + 1e-9).log10()
         };
         for analog in [0.0, 1.0] {
             for (kind, kept, cut) in [(0.0, 100.0, 4000.0), (2.0, 8000.0, 250.0)] {
                 let set =
                     [("analog", analog), ("kind", kind), ("cutoff", 1000.0), ("resonance", 0.0)];
-                let quiet = |hz: f64| tone(&through(hz, 0.01, &set), hz) + 40.0;
+                let quiet = |hz: f64| tone(&through(hz, 0.01, &set), hz, 0.25) + 40.0;
                 assert!(quiet(kept).abs() < 1.5, "{analog} {kind} loses {}", quiet(kept));
                 assert!(quiet(cut) < -44.0, "{analog} {kind} leaves {}", quiet(cut));
             }
             let loud = through(200.0, 0.5, &[("analog", analog), ("drive", 6.0)]);
-            let second = tone(&loud, 400.0) - tone(&loud, 200.0);
+            let second = tone(&loud, 400.0, 0.25) - tone(&loud, 200.0, 0.25);
             assert_eq!(second > -60.0, analog > 0.5, "{second} dB of an even overtone");
         }
+    }
+
+    #[test]
+    fn the_eq_sets_each_band_and_nothing_else() {
+        let eq = Block::find("eq").unwrap();
+        let mut click = Sound::silent(RATE, RATE as usize);
+        click.sides.iter_mut().for_each(|side| side[4800] = 1.0);
+        let bands = [
+            ("sub", 34.0, -30.0),
+            ("bass", 110.0, 6.0),
+            ("low_mid", 316.0, -9.0),
+            ("mid", 1000.0, 0.0),
+            ("high_mid", 3162.0, 12.0),
+            ("high", 7071.0, -6.0),
+            ("air", 14142.0, 3.0),
+        ];
+        let set = values(&eq, &bands.map(|(name, _, db)| (name, db)));
+        let made = whole(&eq, RATE, &[click.clone()], &[], &set, None, 0.0).unwrap();
+        for (name, hz, asked) in bands {
+            let is = tone(&made, hz, 0.0) - tone(&click, hz, 0.0);
+            assert!((is - f64::from(asked)).abs() < 0.5, "{name} is {is:.1} dB, not {asked}");
+        }
+        assert!(made.sides[0][..4799].iter().all(|x| x.abs() < 1e-4), "it comes too early");
+        let still = whole(&eq, RATE, &[click.clone()], &[], &values(&eq, &[]), None, 0.0).unwrap();
+        for (was, is) in click.sides[0].iter().zip(&still.sides[0]) {
+            assert!((was - is).abs() < 1e-4, "it changes a sound with nothing set");
+        }
+    }
+
+    #[test]
+    fn the_eq_makes_room_only_where_and_while_a_second_sound_is_covered() {
+        let eq = Block::find("eq").unwrap();
+        let pad = tones(&[(300.0, 0.1, 1.0), (3000.0, 0.1, 1.0)]);
+        let after = |level: f32, until: f64| {
+            let lead = tones(&[(3000.0, level, until)]);
+            let set = values(&eq, &[("room", 6.0)]);
+            let made = whole(&eq, RATE, &[pad.clone(), lead], &[], &set, None, 0.0).unwrap();
+            [300.0, 3000.0].map(|hz| tone(&made, hz, 0.5) - tone(&pad, hz, 0.5))
+        };
+        let [low, high] = after(0.1, 1.0);
+        assert!(low.abs() < 0.5 && (-6.0..-2.0).contains(&high), "covered: {low:.1} {high:.1}");
+        let [low, high] = after(1.0, 1.0);
+        assert!(low.abs() < 0.5 && high.abs() < 0.5, "not covered: {low:.1} {high:.1}");
+        let [_, high] = after(0.1, 0.1);
+        assert!(high.abs() < 1.0, "it stays away when the second sound is over: {high:.1}");
     }
 
     #[test]

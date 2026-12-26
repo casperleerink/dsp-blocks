@@ -16,6 +16,7 @@ dsp run synth --notes lead.json solo=1 cutoff=0:600,8:3000 vibrato=13 -o lead.wa
 dsp run reverb brass.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
 dsp run filter saw.wav cutoff=0:200,4:3000 resonance=0.5 drive=6 -o warm.wav     # an analog ladder, or analog=0: clean
+dsp run eq pad.wav lead.wav room=6 bass=-3 -o under.wav                          # the pad makes room only where the lead is
 dsp run compressor pad.wav kick.wav key=1 threshold=-30 -o ducked.wav            # the kick pushes the pad down
 dsp run reverb hit.wav mix=0:0,2:1 -o away.wav                                   # a setting that moves: seconds:value
 dsp mix kick.wav wet.wav@0:-4 vocal.wav@8.5:-2 -o mix.wav                        # file@seconds:dB
@@ -50,7 +51,7 @@ A syllable for `throat`, here "bao" that swells and closes. Vary the vowels, len
 After each part and after the mix, run `dsp measure` and look at the `--image`. Check:
 
 - No part is SILENT, and none clips.
-- The balance. One part should own the sub and bass. When two parts are strong in the same band, turn one down there, or move it an octave.
+- The balance. One part should own the sub and bass. When two parts are strong in the same band, let one make `room` for the other with `eq`, turn it down there, or move it an octave.
 - Contrast. `dsp mix` says how much the biggest moment rises, and how many parts already play before it. A rise of 3 dB is not felt, 8 to 10 is. Do not add parts to the big moment: take them out of what comes before, down to one or two.
 - The end. A `fastest fall` of 10 dB or more in a second sounds cut off. Let the last sound ring, with nothing new after it.
 - Loudness. Compare two versions at the same loudness, as the louder one always seems better.
