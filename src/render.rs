@@ -908,6 +908,40 @@ mod tests {
     }
 
     #[test]
+    fn a_flute_is_in_tune_and_slurs_only_what_a_player_can() {
+        let flute = Block::find("flute").unwrap();
+        let play = |first: &str, length: f32, second: &str| {
+            let score = format!(
+                r#"[{{"at": 0, "length": {length}, "note": "{first}"}},
+                    {{"at": 0.5, "length": 0.5, "note": "{second}"}}]"#
+            );
+            let notes = Note::score(&score, 1.0).unwrap();
+            let set = values(&flute, &[("vibrato", 0.0)]);
+            whole(&flute, RATE, &[], &notes, &set, None, 1.0).unwrap()
+        };
+        let off = cents_off(&play("D5", 0.5, "E5"), 587.33);
+        assert!(off.abs() < 6.0, "{off:.1} cents off");
+
+        // How far it falls between the notes, in dB.
+        let dip = |sound: Sound| {
+            let level = |at: f32| {
+                let range = frames(at, RATE)..frames(at + 0.006, RATE);
+                sound.sides[0][range].iter().map(|x| x * x).sum::<f32>()
+            };
+            let lowest = (0..40).map(|i| level(0.48 + 0.002 * i as f32)).fold(f32::MAX, f32::min);
+            10.0 * (level(0.4).min(level(0.7)) / lowest).log10()
+        };
+        let slurred = dip(play("D5", 0.5, "E5"));
+        assert!(slurred < 7.0, "a slur dips {slurred:.1} dB");
+        for (what, sound) in
+            [("a gap", play("D5", 0.47, "E5")), ("the same note", play("D5", 0.5, "D5"))]
+        {
+            let tongued = dip(sound);
+            assert!(tongued > slurred + 3.0, "{what} dips {tongued:.1} dB, a slur {slurred:.1}");
+        }
+    }
+
+    #[test]
     fn a_new_block_builds_and_plays_in_both_languages() {
         for (name, template) in [
             ("tone.rs", include_str!("../templates/block.rs")),
