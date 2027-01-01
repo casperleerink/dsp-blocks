@@ -1,0 +1,669 @@
+namespace block
+
+/// A row has this many samples, and `process` makes them all, unless the block has `frames`.
+pub const FRAMES: u64 = 128
+
+/// What a block is. Its host fills the rows, and it can only read them.
+///
+/// One that makes more than a stereo sound gives a struct of it as `O`, and gets that as `output`.
+/// After the first are other sounds, and controls: values to move a setting of another block with.
+///
+///     @repr(C) @derive(Copy, block.Outputs)
+///     pub struct Outputs {
+///         pub output: [[f32; 128]; 2]
+///         /// Only the echoes
+///         pub wet: [[f32; 128]; 2]
+///         /// How loud it is. As an `f32` it would be one value per call
+///         @block.Outputs(min: "0", max: "1", unit: "ratio")
+///         pub envelope: [f32; 128]
+///     }
+///
+///     impl block.Block<Rows, Outputs> for Block {
+///         fn process(mut own: Block, rows: Rows, mut outputs: Outputs) -> bool { .. }
+pub trait Block<R, O = [[f32; 128]; 2]> {
+    fn new(rate: f32) -> Self;
+    /// Takes the recordings it plays, once, right after `new`. They stay after a `reset`. A block that
+    /// has this says what they are, before its rows: `@block.Rows(samples: "The notes of a piano")`.
+    fn load(mut own: Self, move samples: Samples) { assert false }
+    /// How many samples later a sound comes out than it went in, the same for all outputs.
+    fn latency(own: Self) -> u32 { 0 }
+    /// Goes back to how `new` left it, without taking memory, and gives true. Then the next note can
+    /// play on it at once. Without this each note gets a new block.
+    fn reset(mut own: Self) -> bool { false }
+    /// Makes the next samples, all of `output`, or the first `rows.frames` if its rows have that. Gives
+    /// whether anything can still be heard after them once its inputs are silent and its notes are over:
+    /// `heard` and `Rest` help to know.
+    fn process(mut own: Self, rows: R, mut output: O) -> bool;
+}
+
+/// What a block with `voice: block.Voice` or `voices: [block.Voice; 16]` hears of each note.
+@repr(C) @derive(Copy)
+pub struct Voice {
+    @block.Rows(default: "0", min: "0", max: "16777216", unit: "count", about: "Another number for each new note, also where it touches the last one")
+    pub onset: [f32; 128]
+    @block.Rows(default: "0", min: "0", max: "1", unit: "on", about: "1 while the note is held")
+    pub gate: [f32; 128]
+    @block.Rows(default: "440", min: "5", max: "20000", unit: "Hz", about: "Pitch")
+    pub freq: [f32; 128]
+    @block.Rows(default: "0.8", min: "0", max: "1", unit: "ratio", about: "How hard it is played")
+    pub velocity: [f32; 128]
+}
+
+/// Recordings that a block plays. There is at least one.
+pub struct Samples { priv floats: Vec<f32>, pub all: Vec<Sample> }
+
+/// A recording of one note. What a block makes of them is its own choice: those with another `freq` or
+/// `velocity` can be the zones and layers of an instrument, and those with the same of both are takes of
+/// one note, to play in turn. A wavetable is one whose waves are each `rate / freq` frames long.
+@derive(Copy)
+pub struct Sample {
+    /// Where its left and right start.
+    priv sides: [u64; 2]
+    pub frames: u64
+    /// Frames per second, which can differ from the rate of the block.
+    pub rate: f32
+    /// Its pitch in Hz, or 440 if nobody said.
+    pub freq: f32
+    /// How hard it was played, from 0 to 1, or 0.8 if nobody said.
+    pub velocity: f32
+    /// The frames between which it can go round, also parts of one. Both 0: it cannot.
+    pub loops: [f32; 2]
+}
+
+/// The left, 0, or right, 1, of one of them.
+pub fn Samples.side(own: Samples, sample: u64, side: u64) -> [f32] {
+    let Sample { sides, frames, .. } = own.all[sample]
+    own.floats[sides[side]..sides[side] + frames]
+}
+
+/// Without any, for before `load`.
+pub fn Samples.none() -> Samples { Samples { floats: [], all: [] } }
+
+/// How many floats a `struct sample` of the contract takes.
+const HEAD: u64 = 8
+
+/// Reads what a host wrote: `count` of `struct sample`, and what they point to.
+fn Samples.new(move floats: Vec<f32>, count: u64, at: u64) -> Samples {
+    let all = Vec.from_fn(count) { i =>
+        let head = floats.view_of()[i * HEAD..]
+        Sample {
+            sides: [(head[0].to_bits().to_u64() - at) / 4, (head[1].to_bits().to_u64() - at) / 4]
+            frames: head[2].to_bits().to_u64()
+            rate: head[3]
+            freq: head[4]
+            velocity: head[5]
+            loops: [head[6], head[7]]
+        }
+    }
+    Samples { floats: move floats, all }
+}
+
+/// The same sound with another number of samples per second.
+pub fn resample(sound: [f32], from: f32, to: f32) -> Vec<f32> {
+    if from == to { return sound.to_vec() }
+    let step = from.to_f64() / to.to_f64()
+    // Going down, what does not fit under the new rate has to go.
+    let cut = (1.0 / step).min(1.0) * 0.97
+    Vec.from_fn((sound.len.to_f64() / step).ceil().to_u64()) { i =>
+        let at = i.to_f64() * step
+        let from = (at - REACH / cut).ceil().max(0.0).to_u64()
+        let to = std.num.min((at + REACH / cut).to_u64() + 1, sound.len)
+        let sum = 0.0f64
+        for from in from..to {
+            let away = (from.to_f64() - at) * cut
+            let wave = if away == 0.0 { 1.0 } else { (std.f64.PI * away).sin() / (std.f64.PI * away) }
+            let window = 0.5 + 0.5 * (std.f64.PI * away / REACH).cos()
+            sum += sound[from].to_f64() * wave * window * cut
+        }
+        sum.to_f32()
+    }
+}
+
+const REACH: f64 = 32.0
+
+/// Whether any of a sound can be heard, also when many of it add up. In `output`, what is after
+/// `rows.frames` is silent.
+pub fn heard(sound: [[f32; 128]; 2]) -> bool { heard_in(sound, FRAMES) }
+
+fn heard_in(sound: [[f32; 128]; 2], frames: u64) -> bool { sound.any { side => side[..frames].any { x => x.abs() > 1e-7 } } }
+
+/// Knows when nothing is left of a sound in what holds on to it, such as a delay.
+pub struct Rest { priv silent: u64 = 0x4000_0000_0000_0000 }
+
+pub fn Rest.new() -> Rest { Rest {} }
+
+/// Whether these sounds, all that go in and come out, were heard in the last `longest` samples:
+/// the most that can pass between two that are.
+pub fn Rest.sounds(mut rest: Rest, sounds: [[[f32; 128]; 2]], longest: u64) -> bool { rest.sounds_in(sounds, FRAMES.to_u32(), longest) }
+
+/// The same for a block that has `rows.frames`.
+pub fn Rest.sounds_in(mut rest: Rest, sounds: [[[f32; 128]; 2]], frames: u32, longest: u64) -> bool {
+    let frames = frames.to_u64()
+    rest.silent = if sounds.any({ sound => heard_in(sound, frames) }) { 0 } else { rest.silent + frames }
+    rest.silent <= longest
+}
+
+/// The gain of a level in dB.
+pub fn gain(db: f32) -> f32 { (db * 0.11512925).exp() }
+
+/// How much of the way a one-pole goes each sample to do most of a change in `seconds`.
+pub fn glide(seconds: f32, rate: f32) -> f32 { 1.0 - (-1.0 / (seconds * rate).max(1e-3)).exp() }
+
+/// The same as `glide`, as the cutoff of a gentle lowpass.
+pub fn glide_hz(hz: f32, rate: f32) -> f32 { 1.0 - (-std.f32.TAU * hz / rate).exp() }
+
+@inline(always)
+pub fn mix(a: f32, b: f32, amount: f32) -> f32 { a + (b - a) * amount }
+
+/// From 0 to 1 while `x` goes `from` one value `to` another, slow at both ends.
+pub fn smooth(from: f32, to: f32, x: f32) -> f32 {
+    let x = ((x - from) / (to - from)).clamp(0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// The sine of a phase in turns, without a branch so many go at once.
+@inline(always)
+pub fn sine(turns: f32) -> f32 {
+    let phase = turns + 0.25
+    let x = std.f32.TAU * (0.25 - (phase - phase.floor() - 0.5).abs())
+    let square = x * x
+    x * (1.0 - square * (1.0 / 6.0 - square * (1.0 / 120.0 - square * (1.0 / 5040.0 - square / 362880.0))))
+}
+
+/// White noise from -1 to 1, the same on every run.
+pub struct Noise { priv seed: u32 }
+
+pub fn Noise.new(seed: u32) -> Noise { Noise { seed: seed.wrapping_mul(0x9E3779B9) | 1 } }
+
+@inline
+pub fn Noise.next(mut noise: Noise) -> f32 {
+    noise.seed ^= noise.seed << 13
+    noise.seed ^= noise.seed >> 17
+    noise.seed ^= noise.seed << 5
+    noise.seed.to_i32().to_f32() / 2147483648.0
+}
+
+/// A delay line, read between samples with a cubic so a moving time stays clean.
+pub struct Delay { priv samples: Vec<f32>, priv at: u64 }
+
+/// The next power of 2, unless it is one.
+pub fn power_of_2(x: u64) -> u64 { 1 << (64 - (x - 1).leading_zeros()) }
+
+pub fn Delay.new(seconds: f32, rate: f32) -> Delay {
+    let length = power_of_2((seconds * rate).to_u64() + 8)
+    Delay { samples: Vec.filled(length, 0.0), at: 0 }
+}
+
+pub fn Delay.clear(mut delay: Delay) {
+    std.slice.fill(mut delay.samples, 0.0)
+    delay.at = 0
+}
+
+@inline
+pub fn Delay.write(mut delay: Delay, x: f32) {
+    delay.at = (delay.at + 1) & (delay.samples.len() - 1)
+    delay.samples[delay.at] = x
+}
+
+/// What was written `samples` writes ago, 1 being the last. At least 1.
+@inline
+pub fn Delay.read(delay: Delay, samples: f32) -> f32 {
+    let line = delay.samples.view_of()
+    let samples = samples.clamp(1.0, (line.len - 4).to_f32())
+    // The curve goes through one sample after, so just after the last it is the same as before.
+    let whole = std.num.max(samples.to_u64(), 2)
+    let t = samples - whole.to_f32()
+    let mask = line.len - 1
+    let start = delay.at + 1 + line.len - whole
+    let (p, m, n) = (t + 1.0, t - 1.0, t - 2.0)
+    line[(start + 1) & mask] * (-t * m * n / 6.0)
+        + line[start & mask] * (p * m * n / 2.0)
+        + line[(start - 1) & mask] * (-p * t * n / 2.0)
+        + line[(start - 2) & mask] * (p * t * m / 6.0)
+}
+
+/// A filter that stays stable while its cutoff moves every sample.
+@derive(Copy)
+pub struct Filter { priv a: f32 = 0.0, priv b: f32 = 0.0 }
+
+@derive(Copy)
+pub struct Filtered { pub low: f32, pub band: f32, pub high: f32 }
+
+/// What a `Filter` or a `Ladder` needs of its cutoff and resonance. One serves several.
+@derive(Copy)
+pub struct Tuning { pub g: f32, pub resonance: f32, priv k: f32, priv a: f32 }
+
+/// `resonance` is 0 for none to 1 for just before it rings by itself.
+pub fn Tuning.new(hz: f32, resonance: f32, rate: f32) -> Tuning {
+    let g = (std.f32.PI * (hz / rate).clamp(1e-5, 0.49)).tan()
+    let resonance = resonance.clamp(0.0, 0.985)
+    let k = std.f32.sqrt(2.0) * (1.0 - resonance)
+    Tuning { g, k, a: 1.0 / (1.0 + g * (g + k)), resonance }
+}
+
+pub fn Filter.new() -> Filter { Filter {} }
+
+/// Whether it holds a sound that can still come out. A low cutoff lets go of it slowly.
+pub fn Filter.holds(filter: Filter) -> bool { filter.a.abs().max(filter.b.abs()) > HELD }
+
+const HELD: f32 = 1e-6
+
+@inline
+pub fn Filter.next(mut filter: Filter, x: f32, tuning: Tuning) -> Filtered {
+    let high = (x - (tuning.g + tuning.k) * filter.a - filter.b) * tuning.a
+    let band = tuning.g * high + filter.a
+    let low = tuning.g * band + filter.b
+    filter.a = 2.0 * band - filter.a
+    filter.b = 2.0 * low - filter.b
+    Filtered { low, band, high }
+}
+
+/// The filter of the old synths, twice as steep as a `Filter`: four stages of transistors in a
+/// row, and the last one back into the first. A sound over about 0.3 bends in each of them, which
+/// is its warmth. From a resonance of 0.95 it sings by itself. Run it `Oversampled`.
+@derive(Copy)
+pub struct Ladder { priv four: Ladders = Ladders {} }
+
+pub fn Ladder.new() -> Ladder { Ladder {} }
+
+/// As of a `Filter`.
+pub fn Ladder.holds(ladder: Ladder) -> bool { ladder.four.memory.any { stage => stage.lane(0).abs() > HELD } }
+
+@inline
+pub fn Ladder.next(mut ladder: Ladder, x: f32, tuning: Tuning) -> Filtered {
+    let out = ladder.four.next(fours(x), fours(tuning.g), fours(tuning.resonance))
+    Filtered { low: out.low.lane(0), band: out.band.lane(0), high: out.high.lane(0) }
+}
+
+/// Four ladders side by side, for the notes of an instrument: they cost little more than one, as
+/// each waits for itself. `g` and `resonance` are those of a `Tuning`, and can glide.
+@derive(Copy)
+pub struct Ladders {
+    /// All as far from where they settle without a sound, so 0 is a ladder at rest.
+    priv memory: [simd<f32, 4>; 4] = [fours(0.0); 4]
+    /// What went into the first stage, and what came out of each.
+    priv now: [simd<f32, 4>; 5] = [fours(0.0); 5]
+}
+
+@derive(Copy)
+pub struct Four { pub low: simd<f32, 4>, pub band: simd<f32, 4>, pub high: simd<f32, 4> }
+
+/// The same number four times.
+@inline(always)
+pub fn fours(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+pub fn Ladders.new() -> Ladders { Ladders {} }
+
+pub fn Ladders.clear(mut ladders: Ladders, ladder: u64) {
+    for stage in mut ladders.memory { stage = without(stage, ladder) }
+    for stage in mut ladders.now { stage = without(stage, ladder) }
+}
+
+fn without(x: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
+    let lanes = x.to_array()
+    lanes[lane] = 0.0
+    std.simd.f32x4.from_array(lanes)
+}
+
+pub fn Ladders.next(mut ladders: Ladders, x: simd<f32, 4>, g: simd<f32, 4>, resonance: simd<f32, 4>) -> Four {
+    // No two transistors are the same, so it leans to one side: that gives the even overtones.
+    let lean = fours(0.05)
+    let one = fours(1.0)
+    let back = fours(4.3) * resonance
+    // It loses its lows as it peaks. This gives half of that back.
+    let x = x * (one + back).sqrt() + lean
+    let settled = lean / (one + back)
+    for stage in mut ladders.memory { stage = stage + settled }
+    for stage in mut ladders.now { stage = stage + settled }
+    // What a stage passes depends on where it ends up, so this starts from the last sample.
+    for _ in 0..2 {
+        let stage = [fours(0.0); 4]
+        let passed = [fours(0.0); 4]
+        let rest = fours(0.0)
+        let through = one
+        for n in 0..4 {
+            stage[n] = one / (one + g * passes(ladders.now[n + 1]))
+            passed[n] = g * passes(ladders.now[n])
+            rest = stage[n] * (ladders.memory[n] + passed[n] * rest)
+            through = through * stage[n] * passed[n]
+        }
+        ladders.now[0] = x - back * (rest + through * x) / (one + back * through)
+        for n in 0..4 {
+            ladders.now[n + 1] = stage[n] * (ladders.memory[n] + passed[n] * ladders.now[n])
+        }
+    }
+    for n in 0..4 { ladders.memory[n] = fours(2.0) * ladders.now[n + 1] - ladders.memory[n] }
+    let bent = [fours(0.0); 5]
+    for n in 0..5 { bent[n] = ladders.now[n] * passes(ladders.now[n]) }
+    for stage in mut ladders.memory { stage = stage - settled }
+    for stage in mut ladders.now { stage = stage - settled }
+    Four {
+        low: ladders.now[4]
+        band: fours(3.0) * (bent[2] - fours(2.0) * bent[3] + bent[4])
+        high: bent[0] - fours(4.0) * bent[1] + fours(6.0) * bent[2] - fours(4.0) * bent[3] + bent[4]
+    }
+}
+
+/// `tanh(x) / x`: the share of a voltage that a pair of transistors passes.
+@inline(always)
+fn passes(x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = x * x
+    let near = ((a + fours(105.0)) * a + fours(945.0)) / ((fours(15.0) * a + fours(420.0)) * a + fours(945.0))
+    near.min(fours(1.0) / (x.abs() + fours(1e-9)))
+}
+
+/// How a circuit gives way as it is pushed: close to `tanh`.
+@inline(always)
+pub fn bend(x: f32) -> f32 {
+    let a = x * x
+    let near = ((a + 105.0) * a + 945.0) / ((15.0 * a + 420.0) * a + 945.0)
+    x * near.min(1.0 / (x.abs() + 1e-9))
+}
+
+/// How many samples later a sound comes out of an `Oversampled`.
+pub const LATE: u64 = 32
+/// How many times an `Oversampled` bends for each sample, so the rate that works at.
+pub const TIMES: u64 = 4
+const SLOW: u64 = LATE + 1
+const TAPS: u64 = LATE * TIMES + 1
+
+/// Runs what bends a sound at four times the rate, so the overtones it adds do not fold back
+/// into hearing as grit.
+pub struct Oversampled {
+    priv rise: [[f32; 33]; 4]
+    priv fall: [f32; 129]
+    priv slow: [f32; 66] = [0.0; 66]
+    priv slow_at: u64 = 0
+    priv fast: [f32; 258] = [0.0; 258]
+    priv fast_at: u64 = 0
+}
+
+/// A tap, `away` from the middle, of a filter that passes what is under `cut`, a share of half the rate:
+/// a sinc in a Kaiser window that ends at `reach`. Divide all taps by their sum.
+pub fn lowpass(away: f32, cut: f32, reach: f32) -> f32 {
+    let x = away * std.f32.PI * cut
+    let along = away / reach
+    (if x == 0.0 { 1.0 } else { x.sin() / x }) * bessel(7.5 * (1.0 - along * along).max(0.0).sqrt())
+}
+
+/// It starts just under what can be heard.
+pub fn Oversampled.new() -> Oversampled {
+    let middle = (TAPS / 2).to_f32()
+    let fall = [0.0f32; 129]
+    let sum = 0.0f32
+    for i in 0..TAPS {
+        fall[i] = lowpass(i.to_f32() - middle, 0.98 / TIMES.to_f32(), middle + 1.0)
+        sum += fall[i]
+    }
+    for tap in mut fall { tap /= sum }
+    let rise = [[0.0f32; 33]; 4]
+    for i in 0..TAPS { rise[i % TIMES][i / TIMES] = TIMES.to_f32() * fall[i] }
+    Oversampled { rise, fall }
+}
+
+pub fn Oversampled.clear(mut own: Oversampled) { own = Oversampled { rise: own.rise, fall: own.fall } }
+
+fn bessel(x: f32) -> f32 {
+    let term = 1.0f32
+    let sum = 1.0f32
+    for n in 1..24 {
+        let part = 0.5 * x / n.to_f32()
+        term *= part * part
+        sum += term
+    }
+    sum
+}
+
+@inline
+pub fn Oversampled.next(mut own: Oversampled, x: f32, bend: f32 -> f32) -> f32 {
+    own.slow_at = if own.slow_at == 0 { SLOW - 1 } else { own.slow_at - 1 }
+    own.slow[own.slow_at] = x
+    own.slow[own.slow_at + SLOW] = x
+    let out = 0.0f32
+    for part in 0..TIMES {
+        let bent = bend(dot(own.rise[part], own.slow[own.slow_at..own.slow_at + SLOW]))
+        own.fast_at = if own.fast_at == 0 { TAPS - 1 } else { own.fast_at - 1 }
+        own.fast[own.fast_at] = bent
+        own.fast[own.fast_at + TAPS] = bent
+        if part == 0 { out = dot(own.fall, own.fast[own.fast_at..own.fast_at + TAPS]) }
+    }
+    out
+}
+
+/// The sum of the products, four at a time.
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let sums = fours(0.0)
+    let i = 0u64
+    while i + 4 <= a.len {
+        sums = sums + std.simd.f32x4.load_slice(a, i) * std.simd.f32x4.load_slice(b, i)
+        i += 4
+    }
+    let sum = sums.reduce_add()
+    while i < a.len {
+        sum += a[i] * b[i]
+        i += 1
+    }
+    sum
+}
+
+/// The sum of some numbers, four at a time.
+pub fn sum(all: [f32]) -> f32 {
+    let sums = fours(0.0)
+    for four in 0..all.len / 4 { sums = sums + std.simd.f32x4.load_slice(all, 4 * four) }
+    let sum = sums.reduce_add()
+    for i in all.len / 4 * 4..all.len { sum += all[i] }
+    sum
+}
+
+/// Adds the product of two spectra, or of as much of them as `sum` has room for.
+pub fn multiply_add(mut sum: Spectrum, a: Spectrum, b: Spectrum, sign: f32) {
+    let bins = sum.re.len()
+    let (re, im) = (sum.re.view_of_mut(), sum.im.view_of_mut())
+    let (a_re, a_im, b_re, b_im) = (a.re.view_of(), a.im.view_of(), b.re.view_of(), b.im.view_of())
+    let bins = std.num.min(bins, std.num.min(a_re.len, b_re.len))
+    let signs = fours(sign)
+    let i = 0u64
+    while i + 4 <= bins {
+        let (ar, ai) = (std.simd.f32x4.load_slice(a_re, i), std.simd.f32x4.load_slice(a_im, i))
+        let (br, bi) = (std.simd.f32x4.load_slice(b_re, i), std.simd.f32x4.load_slice(b_im, i))
+        (std.simd.f32x4.load_slice(re, i) + signs * (ar * br - ai * bi)).store_slice(mut re, i)
+        (std.simd.f32x4.load_slice(im, i) + signs * (ar * bi + ai * br)).store_slice(mut im, i)
+        i += 4
+    }
+    while i < bins {
+        re[i] += sign * (a_re[i] * b_re[i] - a_im[i] * b_im[i])
+        im[i] += sign * (a_re[i] * b_im[i] + a_im[i] * b_re[i])
+        i += 1
+    }
+}
+
+/// How much there is of each frequency of a sound, from 0 to half the rate.
+pub struct Spectrum { pub re: Vec<f32>, pub im: Vec<f32> }
+
+pub fn Spectrum.new(bins: u64) -> Spectrum { Spectrum { re: Vec.filled(bins, 0.0), im: Vec.filled(bins, 0.0) } }
+
+pub fn Spectrum.clear(mut spectrum: Spectrum) {
+    std.slice.fill(mut spectrum.re, 0.0)
+    std.slice.fill(mut spectrum.im, 0.0)
+}
+
+/// The Fourier transform of a real sound of a power of 2 samples. Its spectrum has half as many
+/// bins and one more.
+pub struct Fft {
+    priv half: u64
+    /// The cosine and sine of each part of a turn.
+    priv cos: Vec<f32>
+    priv sin: Vec<f32>
+    priv now: Spectrum
+    priv next: Spectrum
+}
+
+pub fn Fft.new(size: u64) -> Fft {
+    let half = size / 2
+    let turn = std.f64.TAU / size.to_f64()
+    Fft {
+        half
+        cos: Vec.from_fn(size) { i => (turn * i.to_f64()).cos().to_f32() }
+        sin: Vec.from_fn(size) { i => (turn * i.to_f64()).sin().to_f32() }
+        now: Spectrum.new(half)
+        next: Spectrum.new(half)
+    }
+}
+
+/// The spectrum of two parts of a sound, one after the other. What they are too short for is silent.
+pub fn Fft.forward(mut fft: Fft, first: [f32], second: [f32], mut spectrum: Spectrum) {
+    let half = fft.half
+    let split = first.len / 2
+    let end = split + second.len / 2
+    pairs(mut fft.now.re[..split], mut fft.now.im[..split], first)
+    pairs(mut fft.now.re[split..end], mut fft.now.im[split..end], second)
+    std.slice.fill(mut fft.now.re[end..], 0.0)
+    std.slice.fill(mut fft.now.im[end..], 0.0)
+    fft.run()
+    let (re, im) = (fft.now.re.view_of()[..half], fft.now.im.view_of()[..half])
+    let (cos, sin) = (fft.cos.view_of()[..half], fft.sin.view_of()[..half])
+    let (to_re, to_im) = (spectrum.re.view_of_mut(), spectrum.im.view_of_mut())
+    for i in 1..half {
+        let (a_re, a_im, b_re, b_im) = (re[i], im[i], re[half - i], im[half - i])
+        let (even_re, even_im, odd_re, odd_im) = (a_re + b_re, a_im - b_im, a_im + b_im, b_re - a_re)
+        to_re[i] = 0.5 * (even_re + cos[i] * odd_re + sin[i] * odd_im)
+        to_im[i] = 0.5 * (even_im + cos[i] * odd_im - sin[i] * odd_re)
+    }
+    to_re[0] = re[0] + im[0]
+    to_im[0] = 0.0
+    to_re[half] = re[0] - im[0]
+    to_im[half] = 0.0
+}
+
+/// Every other sample is the real part, and those between them the imaginary.
+fn pairs(mut re: [f32], mut im: [f32], sound: [f32]) {
+    for i in 0..re.len {
+        re[i] = sound[2 * i]
+        im[i] = sound[2 * i + 1]
+    }
+}
+
+/// The sound of a spectrum, or as much of the end of it as fits in `sound`.
+pub fn Fft.inverse(mut fft: Fft, spectrum: Spectrum, mut sound: [f32]) {
+    let half = fft.half
+    let scale = 0.5 / half.to_f32()
+    let (re, im) = (spectrum.re.view_of()[..half + 1], spectrum.im.view_of()[..half + 1])
+    let (cos, sin) = (fft.cos.view_of()[..half], fft.sin.view_of()[..half])
+    let (to_re, to_im) = (fft.now.re.view_of_mut(), fft.now.im.view_of_mut())
+    for i in 0..half {
+        let (a_re, a_im, b_re, b_im) = (re[i], im[i], re[half - i], im[half - i])
+        let (even_re, even_im, odd_re, odd_im) = (a_re + b_re, a_im - b_im, a_re - b_re, a_im + b_im)
+        to_re[i] = (even_re - cos[i] * odd_im - sin[i] * odd_re) * scale
+        // The other way around, so that the same transform goes back.
+        to_im[i] = -(even_im + cos[i] * odd_re - sin[i] * odd_im) * scale
+    }
+    fft.run()
+    let count = sound.len / 2
+    let (re, im) = (fft.now.re.view_of()[half - count..], fft.now.im.view_of()[half - count..])
+    for i in 0..count {
+        sound[2 * i] = re[i]
+        sound[2 * i + 1] = -im[i]
+    }
+}
+
+/// Transforms `now`, by Stockham: four parts into one at a time, and four numbers at once.
+fn Fft.run(mut fft: Fft) {
+    let quarter = fft.half / 4
+    let width = 1u64
+    while width <= quarter {
+        pass(fft.now.re, fft.now.im, fft.cos, fft.sin, width, mut fft.next.re, mut fft.next.im)
+        std.mem.swap(mut fft.now, mut fft.next)
+        width *= 4
+    }
+    if width < fft.half {
+        for i in 0..width {
+            let (a_re, a_im, b_re, b_im) = (fft.now.re[i], fft.now.im[i], fft.now.re[width + i], fft.now.im[width + i])
+            fft.now.re[i] = a_re + b_re
+            fft.now.im[i] = a_im + b_im
+            fft.now.re[width + i] = a_re - b_re
+            fft.now.im[width + i] = a_im - b_im
+        }
+    }
+}
+
+fn pass(re: [f32], im: [f32], cos: [f32], sin: [f32], width: u64, mut to_re: [f32], mut to_im: [f32]) {
+    let quarter = re.len / 4
+    let block = std.num.max(width, 4)
+    let from = 0u64
+    while from < quarter {
+        // The numbers next to each other share a turn, but for the first time.
+        let apart = if width == 1 { 2u64 } else { 0 }
+        let one = turns(cos, sin, 2 * from, apart)
+        let two = turns(cos, sin, 4 * from, 2 * apart)
+        let three = turns(cos, sin, 6 * from, 3 * apart)
+        let i = from
+        while i < from + block {
+            let (a, b) = (load(re, im, i), load(re, im, quarter + i))
+            let (c, d) = (load(re, im, 2 * quarter + i), load(re, im, 3 * quarter + i))
+            let (ac, across, bd, other) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
+            // A quarter of a turn back.
+            let down = Complex { re: other.im, im: -other.re }
+            let (p, q) = (ac.add(bd), across.add(down).back(one))
+            let (r, s) = (ac.sub(bd).back(two), across.sub(down).back(three))
+            if width > 1 {
+                let to = 3 * from + i
+                p.store(mut to_re, mut to_im, to)
+                q.store(mut to_re, mut to_im, to + width)
+                r.store(mut to_re, mut to_im, to + 2 * width)
+                s.store(mut to_re, mut to_im, to + 3 * width)
+            } else {
+                // The first of each four, then the second of each, and so on.
+                for lane in 0..4 {
+                    let made = Complex { re: across_lanes(p.re, q.re, r.re, s.re, lane), im: across_lanes(p.im, q.im, r.im, s.im, lane) }
+                    made.store(mut to_re, mut to_im, 4 * (i + lane))
+                }
+            }
+            i += 4
+        }
+        from += block
+    }
+}
+
+/// The cosine and sine of four turns that are `apart`.
+@inline(always)
+fn turns(cos: [f32], sin: [f32], at: u64, apart: u64) -> Complex {
+    if apart == 0 { return Complex { re: fours(cos[at]), im: fours(sin[at]) } }
+    let (re, im) = ([0.0f32; 4], [0.0f32; 4])
+    for lane in 0..4 {
+        re[lane] = cos[at + apart * lane]
+        im[lane] = sin[at + apart * lane]
+    }
+    Complex { re: std.simd.f32x4.from_array(re), im: std.simd.f32x4.from_array(im) }
+}
+
+@inline(always)
+fn across_lanes(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([a.lane(lane), b.lane(lane), c.lane(lane), d.lane(lane)])
+}
+
+/// Four numbers: their real and their imaginary parts.
+@derive(Copy)
+struct Complex { re: simd<f32, 4>, im: simd<f32, 4> }
+
+@inline(always)
+fn Complex.add(a: Complex, b: Complex) -> Complex { Complex { re: a.re + b.re, im: a.im + b.im } }
+
+@inline(always)
+fn Complex.sub(a: Complex, b: Complex) -> Complex { Complex { re: a.re - b.re, im: a.im - b.im } }
+
+/// Back by a turn.
+@inline(always)
+fn Complex.back(a: Complex, turn: Complex) -> Complex {
+    Complex { re: a.re * turn.re + a.im * turn.im, im: a.im * turn.re - a.re * turn.im }
+}
+
+@inline(always)
+fn load(re: [f32], im: [f32], at: u64) -> Complex {
+    Complex { re: std.simd.f32x4.load_slice(re, at), im: std.simd.f32x4.load_slice(im, at) }
+}
+
+@inline(always)
+fn Complex.store(x: Complex, mut re: [f32], mut im: [f32], at: u64) {
+    x.re.store_slice(mut re, at)
+    x.im.store_slice(mut im, at)
+}

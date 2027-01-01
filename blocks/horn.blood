@@ -1,0 +1,217 @@
+namespace horn
+
+/// Brass, from one far soft horn to a wall of trombones that tears the hall open. Velocity is
+/// loudness and brightness together: move it within the note to swell. Notes that follow each other
+/// are tongued; move freq within a note to slur.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    /// How many on each note
+    @block.Rows(default: "4", min: "1", max: "12", unit: "count")
+    pub players: [f32; 128]
+    /// The bell: 0.5 a trumpet, 0.85 a trombone, 1 a horn, 1.4 a tuba
+    @block.Rows(default: "1", min: "0.45", max: "2", unit: "ratio")
+    pub size: f32
+    /// How far it tears open when loud: 0.2 a horn, 0.6 a trombone, 1 a film trailer
+    @block.Rows(default: "0.4", min: "0", max: "1", unit: "ratio")
+    pub blaze: [f32; 128]
+    /// Roars into it, for menace
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub growl: [f32; 128]
+    pub voices: [block.Voice; 8]
+    @block.Rows(step: "32")
+    pub frames: u32
+}
+
+/// How often what the players do is read. The sound itself moves every sample.
+const STEP: u64 = 32
+const PLAYERS: u64 = 12
+
+pub struct Block { rate: f32, chairs: Vec<Chair>, bells: [block.Filter; 2] = [block.Filter.new(); 2] }
+
+/// The players of one note.
+struct Chair {
+    index: u64
+    chance: block.Noise
+    held: bool = false
+    onset: f32 = 0.0
+    count: u64 = 0
+    begun: f32 = 0.0
+    freq: f32 = 0.0
+    slur: f32 = 0.0
+    late: [f32; 12] = [0.0; 12]
+    cents: [f32; 12] = [0.0; 12]
+    strong: [f32; 12] = [1.0; 12]
+    effort: [f32; 12] = [0.0; 12]
+    /// Follows the effort, as the highs always come after the lows.
+    open: [f32; 12] = [0.0; 12]
+    drift: [f32; 12] = [0.0; 12]
+    drifts_to: [f32; 12] = [0.0; 12]
+    flutter: [f32; 12]
+    now: Moment = Moment {}
+    // The sound, for all players at once.
+    seeds: [u32; 12]
+    phase: [f32; 12]
+    beat: [f32; 12] = [0.0; 12]
+    air: [f32; 12] = [0.0; 12]
+}
+
+/// What each player does at one moment.
+@derive(Copy)
+struct Moment {
+    /// Turns in a sample.
+    turn: [f32; 12] = [0.0; 12]
+    /// How strong each overtone is against the one below it.
+    next: [f32; 12] = [0.0; 12]
+    level: [f32; 12] = [0.0; 12]
+    breath: [f32; 12] = [0.0; 12]
+    /// How uneven the beats of the lips are. Slow ones are more so.
+    rough: [f32; 12] = [0.0; 12]
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block { Block { rate, chairs: [Chair.new(index) for index in 0..8] } }
+
+    fn reset(mut own: Block) -> bool {
+        for index in 0..8 { own.chairs[index] = Chair.new(index) }
+        own.bells = [block.Filter.new(); 2]
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        output = [[0.0; 128]; 2]
+        for step in 0..rows.frames.to_u64() / STEP {
+            for chair in mut own.chairs { chair.play(rows, step * STEP, own.rate, mut output) }
+        }
+        // The bell keeps the lows in, favours what is near its own tone, and lets the rest out.
+        let bell = block.Tuning.new(430.0 / rows.size.pow(1.25), 0.45, own.rate)
+        for side in 0..2 {
+            for i in 0..rows.frames {
+                let out = own.bells[side].next(output[side][i], bell)
+                output[side][i] = out.high + 0.55 * out.band
+            }
+        }
+        own.chairs.any({ chair => chair.held }) || block.heard(output)
+    }
+}
+
+fn Chair.new(index: u64) -> Chair {
+    let chance = block.Noise.new(index.to_u32() * 1319 + 3)
+    let (flutter, phase, seeds) = ([0.0f32; 12], [0.0f32; 12], [0u32; 12])
+    for x in mut flutter { x = chance.next().abs() }
+    for n in 0..PLAYERS { seeds[n] = (index * PLAYERS + n + 1).to_u32().wrapping_mul(0x9E3779B9) }
+    for x in mut phase { x = chance.next().abs() }
+    Chair { index, flutter, seeds, phase, chance }
+}
+
+fn Chair.play(mut own: Chair, rows: Rows, i: u64, rate: f32, mut output: [[f32; 128]; 2]) {
+    let (onset, freq) = (rows.voices[own.index].onset[i], rows.voices[own.index].freq[i])
+    let velocity = rows.voices[own.index].velocity[i]
+    let held = rows.voices[own.index].gate[i] > 0.5
+    if onset != own.onset { own.begin(freq, velocity, rows.players[i].round().to_u64()) }
+    own.onset = onset
+    own.held = held
+    if !held && own.effort.all({ effort => effort < 1e-3 }) {
+        own.now = Moment {}
+        return
+    }
+    let from = own.now
+    let seconds = STEP.to_f32() / rate
+    own.act(freq, velocity, rows.blaze[i], rows.growl[i], seconds, rate)
+    own.sound(from, mut output, i)
+    own.begun += seconds
+}
+
+fn Chair.begin(mut own: Chair, freq: f32, velocity: f32, count: u64) {
+    let many = if count > 1 { 1.0f32 } else { 0.0 }
+    for n in 0..PLAYERS {
+        // Soft notes come in less together.
+        own.late[n] = many * (0.01 + 0.025 * (1.0 - velocity)) * (1.0 + own.chance.next())
+        own.cents[n] = (2.0 + 6.0 * many) * own.chance.next()
+        own.strong[n] = 1.0 + (0.02 + 0.13 * many) * own.chance.next()
+    }
+    own.count = count
+    own.begun = 0.0
+    own.freq = freq
+}
+
+fn Chair.act(mut own: Chair, freq: f32, velocity: f32, blaze: f32, growl: f32, seconds: f32, rate: f32) {
+    // Between two notes of a slur the lips let go for a moment.
+    let speed = 12.0 * (freq / own.freq).log2().abs() / seconds
+    own.freq = freq
+    own.slur += ((speed / 70.0).min(1.0) - own.slur) * (seconds / 0.012).min(1.0)
+    // In dB for each kHz, the highs fall this fast at full force.
+    let loudest = 14.0 * (2.5f32 / 14.0).pow(blaze)
+    for n in 0..own.count {
+        let now = own.begun - own.late[n]
+        let since = now.max(0.0)
+        let blows = own.held && now >= 0.0
+        // A hard note starts with a punch.
+        let punch = 1.0 + 0.25 * velocity * (-since / 0.12).exp()
+        let aim = if blows { velocity * own.strong[n] * punch * (1.0 - 0.45 * own.slur) } else { 0.0 }
+        let time = if blows { 0.05 - 0.03 * velocity } else { 0.07 }
+        own.effort[n] += (aim - own.effort[n]) * (1.0 - (-seconds / time).exp())
+        own.open[n] += (own.effort[n] - own.open[n]) * (1.0 - (-seconds / 0.04).exp())
+        if own.chance.next() > 0.995 { own.drifts_to[n] = own.chance.next() }
+        own.drift[n] += (own.drifts_to[n] - own.drift[n]) * (seconds / 0.25)
+        let flutters = (27.0 + 5.0 * own.strong[n]) * (1.0 + 0.25 * own.drift[n])
+        own.flutter[n] = (own.flutter[n] + flutters * seconds).fract()
+        let flutter = growl * block.sine(own.flutter[n])
+        // The lips look for the note before they lock on it.
+        let search = (-since / 0.025).exp()
+        let cents = own.cents[n] + 4.0 * own.drift[n]
+            - search * (45.0 - 30.0 * block.sine(31.0 * since))
+            - (if own.held { 0.0 } else { 25.0 })
+            + 25.0 * flutter
+        let hz = freq * (cents / 1200.0).exp2()
+        let alive = 1.0 + 0.05 * own.drift[n] + 0.4 * flutter
+        let open = (own.open[n].min(own.effort[n] + 0.1) * alive).clamp(0.0, 1.15)
+        let falls = 38.0 * (loudest / 38.0).pow(open.pow(1.4))
+        own.now.turn[n] = hz / rate
+        own.now.next[n] = block.gain(-falls * hz / 1000.0)
+        // A low note has more overtones to share the same strength.
+        own.now.level[n] = 0.08 * (own.effort[n] * alive).max(0.0).pow(1.1) * (hz / 200.0 / own.count.to_f32()).sqrt()
+        own.now.rough[n] = (130.0 / hz).clamp(1.0, 3.0)
+        own.now.breath[n] = 0.025 + 0.3 * search
+    }
+}
+
+@overflow(wrap)
+fn Chair.sound(mut own: Chair, from: Moment, mut output: [[f32; 128]; 2], start: u64) {
+    let gains = [[0.0f32; 12]; 2]
+    for n in 0..own.count {
+        let seat = (n + own.index) % own.count
+        let place = 0.75 * ((2 * seat + 1).to_f32() / own.count.to_f32() - 1.0)
+        gains[0][n] = ((1.0 - place) / 2.0).sqrt()
+        gains[1][n] = ((1.0 + place) / 2.0).sqrt()
+    }
+    let to = own.now
+    for i in 0..STEP {
+        let along = (i + 1).to_f32() / STEP.to_f32()
+        let (left, right) = ([0.0f32; 12], [0.0f32; 12])
+        for n in 0..PLAYERS {
+            let seed = own.seeds[n]
+            seed ^= seed << 13
+            seed ^= seed >> 17
+            seed ^= seed << 5
+            own.seeds[n] = seed
+            let noise = seed.to_i32().to_f32() / 2147483648.0
+            let phase = own.phase[n] + to.turn[n] * (1.0 + 0.004 * to.rough[n] * own.beat[n])
+            let over = phase >= 1.0
+            own.phase[n] = if over { phase - 1.0 } else { phase }
+            // No two beats of the lips are the same.
+            own.beat[n] = if over { noise } else { own.beat[n] }
+            // Every overtone at once, each weaker than the last by the same share.
+            let next = block.mix(from.next[n], to.next[n], along)
+            let (sin, cos) = (block.sine(0.5 * own.phase[n]), block.sine(0.5 * own.phase[n] + 0.25))
+            let less = 1.0 - next
+            let wave = 2.0 * next * sin * cos / (less * less + 4.0 * next * sin * sin + 1e-9)
+            own.air[n] += 0.3 * (noise - own.air[n])
+            let level = block.mix(from.level[n], to.level[n], along)
+            let x = level * ((1.0 + 0.025 * to.rough[n] * own.beat[n]) * wave + to.breath[n] * own.air[n])
+            left[n] = x * gains[0][n]
+            right[n] = x * gains[1][n]
+        }
+        output[0][start + i] += block.sum(left)
+        output[1][start + i] += block.sum(right)
+    }
+}

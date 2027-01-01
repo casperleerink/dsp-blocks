@@ -1,0 +1,4 @@
+{
+  "allow": ["large_copy_struct", "shadowed_param"],
+  "affine": ["block.Noise", "block.Rest", "block.Shared", "compressor.Block", "throat.Wander"]
+}

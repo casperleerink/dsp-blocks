@@ -1,0 +1,553 @@
+/// The contract between a block and its host, with blocks that keep it and blocks that do not.
+namespace contract_tests
+
+/// A block in C with this text and memory, of which `process` is `body`.
+fn made(text: str, memory: str, body: str, after: str = "") -> host.Block needs { std.sys.Env, std.sys.Fs, std.sys.Process, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    let source = std.text.replace(SOURCE, "TEXT", std.text.replace(text, "\n", "\\n"))
+    let source = std.text.replace(std.text.replace(source, "MEMORY", memory), "BODY", body)
+    render_tests.compiled("made.c", "$source\n$after")?
+}
+
+const SOURCE: str = r#"
+#include "block.h"
+static struct { float output[2][FRAMES]; MEMORY } rows;
+static float rate;
+static int now;
+const char *describe(void) { return "about It.\nTEXT"; }
+void *prepare(float new_rate) { rate = new_rate; now = 0; return &rows; }
+static int each(int i) { BODY }
+int process(void) {
+    int sounds = 0;
+    for (int i = 0; i < FRAMES; i++, now++) {
+        rows.output[0][i] = rows.output[1][i] = 0;
+        sounds = each(i);
+    }
+    return sounds;
+}
+"#
+
+fn reason(result: Result<host.Block, compile.Failed>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => e.reason.clone(),
+    }
+}
+
+test "a line that a host does not know changes nothing, and text can hold any sign" {
+    let text = """
+        about A = b: c, d=1: e
+        color red
+        samples Any = one: or more
+        param size k-rate 1 0.5 2 m How big = it is: 3 is big
+        license MIT = free
+        voices 2
+        param freq a-rate 440 5 20000 Hz Pitch
+        tempo
+        start big size=2 freq=50.5: Is a=b: or c=d? size=9
+        start plain: As it is
+        """
+    let found = host.Description.parse(text)?
+    assert found.about == "A = b: c, d=1: e" && found.samples == "Any = one: or more"
+    assert found.shared == 1 && found.params.len() == 2 && found.voices == 2
+    assert found.params[0].about == "How big = it is: 3 is big"
+    assert found.starts.len() == 2 && found.starts[1].settings.is_empty()
+    assert found.starts[0].about == "Is a=b: or c=d? size=9"
+    assert found.starts[0].settings == [("size", 2.0f32), ("freq", 50.5f32)]
+    // The output, a value of its own, and two rows.
+    assert found.size() == 256 + 1 + 2 * 128
+}
+
+fn refused(line: str) -> str {
+    try {
+        let _ = host.Description.parse("about It.\nparam size k-rate 1 0 2 m How big\n$line")?
+        ""
+    } catch { compile.Failed { reason } => reason }
+}
+
+test "a description that is wrong is refused, and says where" {
+    for (line, why) in [
+        ("param size 1 0 2 m How big", "a-rate or k-rate"),
+        ("param size b-rate 1 0 2 m How big", "a-rate or k-rate"),
+        ("param size a-rate 3 0 2 m How big", "between min and max"),
+        ("inputs two", "not a count"),
+        ("samples", "samples are"),
+        ("hears size 1", "which input it hears"),
+        ("inputs 1\nhears size 2", "which input it hears"),
+        ("inputs 1\nhears sise 1", "which input it hears"),
+        ("step 3", "a step is"),
+        ("step 0", "a step is"),
+        ("step 256", "a step is"),
+        ("output", "an output is"),
+        ("output output Again", "an output `output` already"),
+        ("output wet Once\ncontrol wet a-rate 0 1 m Twice", "an output `wet` already"),
+        ("control loud b-rate 0 1 m Loud", "a-rate or k-rate"),
+        ("control loud k-rate 1 1 m Loud", "min must be below max"),
+        ("control loud k-rate 0 1 m", "a control is"),
+        ("start big size=2 without an end", "a start is"),
+        ("start big size=2 m: Big", "`m` is not setting=value"),
+        ("start big size=huge: Big", "not a number"),
+        ("start big sise=2: Big", "no such setting: sise"),
+        ("start big size=3: Big", "no such setting: size=3"),
+    ] {
+        assert refused(line).contains(why)
+    }
+}
+
+const KEYS: str = """
+    namespace keys
+
+    /// Its voices.
+    REPR @derive(Copy)
+    pub struct Key {
+        @block.Rows(default: "440", min: "5", max: "20000", unit: "Hz", about: "Pitch")
+        pub freq: [f32; 128]
+    }
+
+    /// Keys.
+    @repr(C) @derive(Copy, block.Rows)
+    pub struct Rows {
+        /// Of all
+        @block.Rows(default: "1", min: "0", max: "9", unit: "Hz")
+        pub SHARED: f32
+        pub voices: [Key; 2]
+    }
+
+    pub struct Block {}
+
+    impl block.Block<Rows> for Block {
+        fn new(rate: f32) -> Block { Block {} }
+        fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool { false }
+    }
+    """
+
+fn unbuilt(repr: str, shared: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, wasm.Wasmtime } fails { std.sys.IoError } {
+    try {
+        let _ = render_tests.compiled("keys.blood", KEYS.replace("REPR", repr).replace("SHARED", shared))?
+        ""
+    } catch {
+        compile.Failed { reason } => reason,
+        _ => ?,
+    }
+}
+
+test "a voice that a host cannot find its way in is refused" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        assert unbuilt("@repr(C)", "speed")? == ""
+        assert unbuilt("@repr(C)", "freq")?.contains("both the block and its voices have a setting of this name")
+        assert unbuilt("", "speed")?.contains("its struct needs @repr(C)")
+    }
+}
+
+/// The frame of the loudest sample.
+fn loudest(side: [f32]) -> u64 {
+    let most = 0u64
+    for i in 0..side.len { if side[i].abs() > side[most].abs() { most = i } }
+    most
+}
+
+test "a sound comes out of every effect at the sample it went in, at any rate" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        for rate in [8000u32, 22050, 44100, 48000, 96000] {
+            let click = sound.Sound.silent(rate, 1000)
+            for side in mut click.sides { side[500] = 0.5 }
+            let effects: Vec<(str, Vec<(str, f32)>)> = [
+                ("limiter", []),
+                ("eq", []),
+                ("filter", [("analog", 0.0), ("kind", 2.0), ("cutoff", 20.0), ("resonance", 0.0)]),
+                ("filter", [("analog", 1.0), ("kind", 2.0), ("cutoff", 20.0), ("resonance", 0.0)]),
+                ("reverb", [("mix", 0.0)]),
+                ("convolution", [("mix", 0.0)]),
+                ("compressor", []),
+            ]
+            for (name, settings) in effects {
+                let effect = host.Block.find(name)?.tried()?
+                let heard = render.play(effect, render.Pace { rate }, [click.clone()], [], render_tests.set(effect, settings)?, .None, 0.0)?[0]
+                assert loudest(heard.sides[0]) == 500
+            }
+        }
+    }
+}
+
+test "latency is that of the rate, in samples" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let limiter = host.Block.find("limiter")?
+        for (rate, late) in [(44100u32, 221u64), (48000, 240), (96000, 480)] {
+            let running = limiter.start(rate)?
+            defer running.close()
+            assert running.latency == late
+        }
+        // Without the export it is 0.
+        let none = made("", "", "return 0;")?.start(RATE)?
+        defer none.close()
+        assert none.latency == 0
+        let wrong = made("", "", "return 0;", "int latency(void) { return -1; }")?
+        assert reason(checked(wrong)).contains("`latency` is -1")
+    }
+}
+
+const RATE: u32 = 48000
+
+fn checked(block: host.Block) -> Result<host.Block, compile.Failed> needs { wasm.Wasmtime } {
+    try {
+        block.check()?
+        .Ok(block.clone())
+    } catch { e => .Err(e) }
+}
+
+/// Left: 1 at the first sample of each note. Right: how many are held.
+const PROBE: str = "voices 2\nparam onset a-rate 0 0 16777216 count New\nparam gate a-rate 0 0 1 on Held\nparam freq a-rate 440 5 20000 Hz Pitch\n"
+
+fn probe() -> host.Block needs { std.sys.Env, std.sys.Fs, std.sys.Process, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    made(PROBE, "struct { float onset[FRAMES], gate[FRAMES], freq[FRAMES]; } voices[2];", """
+        static float last[2];
+        for (int v = 0; v < 2; v++) {
+            rows.output[0][i] += voices_onset(v, i) != last[v];
+            last[v] = voices_onset(v, i);
+            rows.output[1][i] += rows.voices[v].gate[i];
+        }
+        return 0;
+        """.replace("voices_onset(v, i)", "rows.voices[v].onset[i]"))?
+}
+
+test "notes that touch on one voice each begin at their own sample, with no gap" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // Two are always held, so each takes a voice at the sample where that is let go. No start
+        // is at the start of a block.
+        let notes: Vec<str> = []
+        for i in 0..20 { notes.push(r#"{"at": AT, "length": 0.02, "freq": 100}"#.replace("AT", "${(i.to_f32() * 480.0 + 7.0) / 48000.0}")) }
+        let heard = render_tests.play(probe()?, "[${std.text.join(notes, ",")}]", [], 0.0)?
+        for i in 0..heard.len() {
+            let starts = i >= 7 && (i - 7) % 480 == 0 && (i - 7) / 480 < 20
+            assert heard.sides[0][i] == (if starts { 1.0 } else { 0.0 })
+            if i >= 487 && i < 7 + 20 * 480 { assert heard.sides[1][i] == 2.0 }
+        }
+        assert heard.sides[1][heard.len() - 1] == 1.0
+    }
+}
+
+test "notes that touch in beats touch in samples" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let notes = [r#"{"at": AT, "length": 0.25, "freq": 100}"#.replace("AT", "${n.to_f32() / 4.0}") for n in 0..400]
+        let score = render.score("[${std.text.join(notes, ",")}]", 60.0 / 123.0)?
+        let heard = render.play(probe()?, render.Pace { rate: RATE }, [], score, Vec.filled(3, .None), .None, 0.0)?[0]
+        assert heard.sides[1].all { held => held == 1.0 }
+    }
+}
+
+test "notes of a chord agree on the settings of the block in any order" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "param a k-rate 0 0 9 m A\nparam b k-rate 0 0 9 m B\nvoices 2\nparam gate a-rate 0 0 1 on Held\n"
+        let block = made(text, "float a, b; float gate[2][FRAMES];", "return 0;")?
+        let _ = render_tests.play(block, r#"[{"at": 0, "length": 1, "a": 1, "b": 2}, {"at": 0, "length": 1, "b": 2, "a": 1}]"#, [], 0.0)?
+    }
+}
+
+test "a setting of a whole run goes on from note to note, and that of a note starts with it" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "param level a-rate 0 0 1 ratio Level\nvoices 1\nparam gate a-rate 0 0 1 on Held\n"
+        let block = made(text, "float level[FRAMES], gate[FRAMES];", "rows.output[0][i] = rows.level[i] * rows.gate[i]; return 0;")?
+        let notes = render.score(r#"[{"at": 0.25, "length": 0.1}, {"at": 0.5, "length": 0.1}, {"at": 0.75, "length": 0.1, "level": [[0, 0], [0.1, 1]]}]"#, 1.0)?
+        let rises = render.Value.Points([render.Point { time: 0.0, value: 0.0 }, render.Point { time: 1.0, value: 1.0 }])
+        let heard = render.play(block, render.Pace { rate: RATE }, [], notes, [.Some(rises), .None], .None, 0.0)?[0]
+        for (time, level) in [(0.3f32, 0.3f32), (0.55, 0.55), (0.8, 0.5)] { assert (heard.sides[0][render.frames(time, RATE)] - level).abs() < 1e-4 }
+    }
+}
+
+test "a note that touches the last one is struck again" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // All 16 voices are held, and the 17th note takes the one that ends as it begins.
+        let notes: Vec<str> = [r#"{"at": 0, "length": 1, "freq": 60}"#]
+        for _ in 0..15 { notes.push(r#"{"at": 0, "length": 3, "freq": 60, "velocity": 0.001}"#) }
+        notes.push(r#"{"at": 1, "length": 1, "freq": 60}"#)
+        for name in ["drum", "synth"] {
+            let settings: Vec<(str, f32)> = if name == "drum" { [("ring", 0.1)] } else { [("decay", 0.1), ("sustain", 0.0), ("release", 0.05)] }
+            let heard = render_tests.play(host.Block.find(name)?, "[${std.text.join(notes, ",")}]", settings, 1.0)?
+            assert render_tests.peak(heard, 1.0, 1.1) > 10.0 * render_tests.peak(heard, 0.8, 0.99)
+        }
+    }
+}
+
+test "a setting at k-rate is one value per call, and what comes after it is in place" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let block = made("param slow k-rate 0 0 1 ratio Slow\nparam quick a-rate 0 0 1 ratio Quick\n", "float slow; float quick[FRAMES];", "rows.output[0][i] = rows.slow; rows.output[1][i] = rows.quick[i]; return 0;")?
+        let line = render.Value.Points([render.Point { time: 0.0, value: 0.0 }, render.Point { time: 0.1, value: 1.0 }])
+        let heard = render.play(block, render.Pace { rate: RATE }, [], [], [.Some(line.clone()), .Some(line)], .Some(0.1), 0.0)?[0]
+        for i in 0..heard.len() {
+            assert (heard.sides[1][i] - i.to_f32() / 4800.0).abs() < 1e-6
+            assert heard.sides[0][i] == heard.sides[1][i / 128 * 128]
+        }
+    }
+}
+
+test "a block makes as many samples at a time as asked, if it can, and they are the same" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "step 2\nparam slow k-rate 0 0 1 ratio Slow\nparam quick a-rate 0 0 1 ratio Quick\n"
+        let block = made(text, "float slow; float quick[FRAMES];", "return 0;", """
+            int process_frames(int frames) {
+                for (int i = 0; i < frames; i++, now++) {
+                    rows.output[0][i] = rows.slow;
+                    rows.output[1][i] = now + rows.quick[i];
+                }
+                return 1;
+            }
+            """)?
+        let line = render.Value.Points([render.Point { time: 0.0, value: 0.0 }, render.Point { time: 0.01, value: 1.0 }])
+        for frames in [2u64, 32, 96] {
+            let heard = render.play(block, render.Pace { rate: RATE, frames }, [], [], [.Some(line.clone()), .Some(line.clone())], .Some(0.01), 0.0)?[0]
+            for i in 0..480 {
+                assert (heard.sides[0][i] - (i / frames * frames).to_f32() / 480.0).abs() < 1e-6
+                assert (heard.sides[1][i] - i.to_f32() * (1.0 + 1.0 / 480.0)).abs() < 1e-3
+            }
+        }
+        let blocks = [move block, host.Block.find("reverb")?]
+        for (n, frames) in [(0u64, 33u64), (0, 0), (0, 256), (1, 64)] {
+            let asked = blocks[n]
+            let said = try {
+                let _ = render.play(asked, render.Pace { rate: RATE, frames }, [], [], Vec.from_fn(asked.description.params.len()) { _ => .None }, .Some(0.01), 0.0)?
+                ""
+            } catch { compile.Failed { reason } => reason }
+            assert said.contains("cannot make $frames samples at a time")
+        }
+        assert reason(checked(made("step 2\n", "", "return 0;")?)).contains("does not export the function `process_frames`")
+    }
+}
+
+test "notes of one voice play on one copy, if that can go back to its start" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "voices 1\nparam gate a-rate 0 0 1 on Held\n"
+        let body = "static int notes; if (now == 0) notes++; rows.output[0][i] = notes; return 0;"
+        let notes = render.score(r#"[{"at": 0, "length": 0.01}, {"at": 0.1, "length": 0.01}, {"at": 0.2, "length": 0.01}]"#, 1.0)?
+        for (reset, counts) in [
+            ("", [1.0f32, 1.0, 1.0]),
+            ("int reset(void) { return 0; }", [1.0, 1.0, 1.0]),
+            ("int reset(void) { now = 0; return 1; }", [1.0, 2.0, 3.0]),
+        ] {
+            let block = made(text, "float gate[FRAMES];", body, reset)?
+            let heard = render.play(block, render.Pace { rate: RATE }, [], notes, [.None], .None, 0.0)?[0]
+            for n in 0..3 { assert heard.sides[0][n * 4800 + 100] == counts[n] }
+        }
+    }
+}
+
+test "a block that says it went back to its start did" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let wrong = made("", "", "rows.output[0][i] = now; return 1;", "int reset(void) { return 1; }")?
+        assert reason(checked(wrong)).contains("after its `reset`")
+        let able: Vec<str> = []
+        for (player, _) in host.list()? {
+            assert reason(checked(player)) == ""
+            let running = player.clone().tried()?.start(RATE)?
+            defer running.close()
+            if running.reset()? { able.push(player.name.clone()) }
+        }
+        assert able == ["drum", "flute", "horn", "sampler", "synth", "throat"]
+    }
+}
+
+/// Another sound, a control of each rate, and then an input and a setting, all in their place.
+const ALL: str = "output wet Wet\ninputs 1\ncontrol slow k-rate 0 1 ratio Slow\nparam size k-rate 1 0 9 m Size\ncontrol quick a-rate -1 1 ratio Quick\n"
+const ALL_MEMORY: str = "float wet[2][FRAMES], slow, quick[FRAMES], input[2][FRAMES], size;"
+
+test "every output comes out in its place, as late as the first, and a control stays in its range" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let block = made(ALL, ALL_MEMORY, """
+            rows.output[1][i] = rows.input[1][i];
+            rows.wet[0][i] = now;
+            rows.wet[1][i] = -rows.size;
+            rows.quick[i] = (now - 100) / 64.0f;
+            if (i == 0) rows.slow = now / 512.0f;
+            return 0;
+            """, "int latency(void) { return 100; }")?
+        let input = sound.Sound.silent(RATE, 1000)
+        for i in 0..1000 { input.sides[1][i] = i.to_f32() }
+        let heard = render.play(block, render.Pace { rate: RATE }, [input], [], [.Some(.Fixed(7.0))], .Some(1000.0 / 48000.0), 0.0)?
+        assert heard.len() == 4
+        for made in heard { assert made.len() == 1000 }
+        for i in 0..900 {
+            let now = i + 100
+            assert heard[0].sides[1][i] == now.to_f32()
+            assert heard[1].sides[0][i] == now.to_f32() && heard[1].sides[1][i] == -7.0
+            assert heard[2].sides[0][i] == ((now / 128 * 128).to_f32() / 512.0).min(1.0)
+            assert heard[3].sides[0][i] == (i.to_f32() / 64.0).min(1.0)
+            for control in 2..4 { assert heard[control].sides[0][i] == heard[control].sides[1][i] }
+        }
+    }
+}
+
+test "of copies per note the sounds add up, and a control is that of the last note" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "output other Other\ncontrol pitch a-rate 0 1000 Hz Pitch\nvoices 1\nparam gate a-rate 0 0 1 on Held\nparam freq a-rate 440 5 20000 Hz Pitch\n"
+        let block = made(text, "float other[2][FRAMES], pitch[FRAMES], gate[FRAMES], freq[FRAMES];", "rows.other[0][i] = rows.gate[i]; rows.pitch[i] = rows.freq[i]; return 0;")?
+        // Not in order, and only the other output is heard.
+        let notes = render.score(r#"[{"at": 0.3, "length": 0.1, "freq": 300}, {"at": 0.1, "length": 0.4, "freq": 100}, {"at": 0.2, "length": 0.05, "freq": 200}]"#, 1.0)?
+        let heard = render.play(block, render.Pace { rate: RATE }, [], notes, [.None, .None], .None, 0.0)?
+        for made in heard { assert made.len() == render.frames(0.5, RATE) }
+        for (time, adds, pitch) in [(0.05f32, 0.0f32, 100.0f32), (0.15, 1.0, 100.0), (0.22, 2.0, 200.0), (0.27, 1.0, 200.0), (0.35, 2.0, 300.0), (0.45, 1.0, 300.0)] {
+            let i = render.frames(time, RATE)
+            assert heard[1].sides[0][i] == adds && heard[2].sides[0][i] == pitch
+        }
+    }
+}
+
+test "a control goes on through a note that makes no sound" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "control level a-rate 0 1 ratio Level\nvoices 1\nparam gate a-rate 0 0 1 on Held\n"
+        let block = made(text, "float level[FRAMES], gate[FRAMES];", "rows.level[i] = rows.gate[i]; return 0;")?
+        let heard = render.play(block, render.Pace { rate: RATE }, [], [render.Note.single(0.1)], [.None], .None, 0.0)?
+        assert heard[1].len() == 4800 && heard[1].sides[0].all({ x => x == 1.0 })
+    }
+}
+
+test "a setting follows a sound, as what it stands for, and never outside its range" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let work = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move work)
+        let path = "${work.path()}/env.wav"
+        sound.Sound { rate: RATE, sides: [[0.0, 5.0, 20.0], [0.0, 0.0, 0.0]] }.write(path)?
+        let param = made("param cutoff a-rate 440 20 5000 Hz Cutoff\n", "float cutoff[FRAMES];", "return 0;")?.description.params[0].clone()
+        assert render.Value.parse("$path:100:200", param, RATE)? == .Sound([100.0, 600.0, 2100.0])
+        assert render.Value.parse("$path:0:20:4000:2000", param, RATE)? == .Sound([4000.0, 3500.0, 2000.0])
+        for (ends, why) in [
+            ("", "0 is outside 20 to 5000 Hz"),
+            (":200:4000", "goes from 0 to 20, which stands for 200 to 76200: 76200 is outside"),
+            (":4000:200", "-72000 is outside"),
+            (":0:10:200:4000", "7800 is outside"),
+            (":3:3:200:4000", "cannot be two values"),
+            (":200", "file.wav:low:high"),
+        ] {
+            let said = try {
+                let _ = render.Value.parse("$path$ends", param, RATE)?
+                ""
+            } catch { compile.Failed { reason } => reason }
+            assert said.contains(why)
+        }
+    }
+}
+
+fn length(body: str) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    render.play(made("", "", body)?, render.Pace { rate: RATE }, [], [], [], .None, 20.0)?[0].len()
+}
+
+test "a block is over once it says so, or else once it is silent for long" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // It is not asked for more after that, though this one would give it.
+        assert length("rows.output[0][i] = now < 1000 || now > 2000; return now < 1000;")? == 1000
+        // A silence in between is not the end.
+        assert length("rows.output[0][i] = now == 0 || now == 144000; return now < 144000;")? == 144001
+        // One that cannot know, and one that never ends.
+        assert length("rows.output[0][i] = now < 1000; return 1;")? == 1000
+        assert length("rows.output[0][i] = 1; return 1;")? == 20 * 48000
+        assert render.play(made("", "", "rows.output[0][i] = 1; return 1;")?, render.Pace { rate: RATE }, [], [], [], .None, 0.01)?[0].len() == 480
+        // Another sound can go on after the first, but a control is not heard.
+        let rings = made("output wet Wet\ncontrol level k-rate 0 1 ratio Level\n", "float wet[2][FRAMES], level;", "rows.level = 1; rows.wet[1][i] = now < 1000; return 1;")?
+        assert render.play(rings, render.Pace { rate: RATE }, [], [], [], .None, 20.0)?[0].len() == 1000
+    }
+}
+
+fn ringing(player: host.Block, frames: u64) -> str needs { wasm.Wasmtime } fails { compile.Failed } {
+    let hit = sound.Sound.silent(RATE, 4800)
+    for side in mut hit.sides { for i in 0..4800 { side[i] = 0.5 * (0.05 * i.to_f32()).sin() } }
+    let inputs = Vec.from_fn(player.description.inputs) { _ => hit.clone() }
+    let notes = if player.description.voices == 0 { [] } else { render.score(r#"[{"at": 0, "length": 0.4, "freq": 90}, {"at": 0.5, "length": 0.4, "freq": 110}]"#, 1.0)? }
+    let settings: Vec<(str, f32)> = if player.name == "synth" { [("body", 0.5), ("strike", 0.5), ("ring", 0.5)] } else { [] }
+    let values = render_tests.set(player, settings)?
+    let whole = render.play(player, render.Pace { rate: RATE, frames }, inputs, notes, values, .None, 60.0)?[0]
+    let more = render.play(player, render.Pace { rate: RATE, frames }, inputs, notes, values, .Some(whole.seconds() + 6.0), 0.0)?[0]
+    if more.end(1e-6) > whole.len() { return "${player.name}, $frames at a time, was over at ${whole.len()} and sounds until ${more.end(1e-6)}" }
+    ""
+}
+
+test "every block rings out before it says it is over" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime, std.tasks.PoolTasks } {
+        let players: Vec<(host.Block, u64)> = []
+        for (player, _) in host.list()? {
+            for frames in [32u64, 128] { if frames % player.description.step == 0 { players.push((player.clone().tried()?, frames)) } }
+        }
+        let wrong = std.tasks.par_map_dynamic(players, 1) { player => ringing(player.0, player.1) catch { e => e.reason.clone() } }
+        assert wrong.filter({ wrong => !wrong.is_empty() }) == []
+    }
+}
+
+/// Why a list of samples is refused, next to a sound of a second.
+fn unread(list: str) -> str needs { std.sys.Env, std.sys.Fs, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    let work = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move work)
+    sound.Sound.silent(RATE, 48000).write("${work.path()}/one.wav")?
+    std.sys.Fs.write("${work.path()}/list.json", std.bytes.of_str(list))?
+    try {
+        let _ = host.Block.find("sampler")?.load(samples.read("${work.path()}/list.json")?)?
+        ""
+    } catch { compile.Failed { reason } => reason }
+}
+
+test "samples that are wrong are refused, and say which" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        for (list, why) in [
+            (r#"[{"file": "one.wav", "note": "C2", "velocity": 0.5, "loop": [0.5, 1]}]"#, ""),
+            ("{}", "samples are a sound"),
+            ("[]", "no samples in it"),
+            (r#"[{"note": "C2"}]"#, "sample 1: its `file`"),
+            (r#"[{"file": "two.wav"}]"#, "two.wav"),
+            (r#"[{"file": "one.wav"}, {"file": "one.wav", "root": 60}]"#, "sample 2: it has no `root`"),
+            (r#"[{"file": "one.wav", "note": "H2"}]"#, "not a note"),
+            (r#"[{"file": "one.wav", "freq": 0}]"#, "sample 1: its pitch"),
+            (r#"[{"file": "one.wav", "velocity": 90}]"#, "from 0 to 1"),
+            (r#"[{"file": "one.wav", "loop": [0.5, 2]}]"#, "within the sound"),
+            (r#"[{"file": "one.wav", "loop": [0.5, 0.4]}]"#, "within the sound"),
+            (r#"[{"file": "one.wav", "loop": 0.5}]"#, "[start, end] in seconds"),
+        ] {
+            let said = unread(list)?
+            assert said.contains(why) && said.is_empty() == why.is_empty()
+        }
+        assert reason(loaded(host.Block.find("reverb")?)).contains("plays no samples")
+        for (place, why) in [("0", "no room"), ("(char *)room(bytes) + 2", "where they cannot be"), ("(char *)room(bytes) + 65532", "where they cannot be")] {
+            let block = made("samples Any", "", "return 0;", "void *samples(int count, int bytes) { return PLACE; }".replace("PLACE", place))?
+            assert reason(checked(block)).contains(why)
+        }
+        assert reason(checked(made("samples Any", "", "return 0;")?)).contains("does not export the function `samples`")
+    }
+}
+
+fn loaded(move block: host.Block) -> Result<host.Block, compile.Failed> {
+    try { .Ok(block.load([host.Sample { sound: sound.Sound.silent(RATE, 100) }])?) } catch { e => .Err(e) }
+}
+
+test "a block that plays samples does not start without them" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let said = try {
+            let _ = render.play(host.Block.find("sampler")?, render.Pace { rate: RATE }, [], [], Vec.filled(10, .None), .Some(0.1), 0.0)?
+            ""
+        } catch { compile.Failed { reason } => reason }
+        assert said.contains("needs --samples")
+    }
+}
+
+test "a block that gives a wrong place, a wrong number or nothing is refused" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        for (from, to, why) in [
+            ("return &rows;", "return (char *)&rows + 2;", "no place for a float"),
+            ("return &rows;", "return (void *)(__builtin_wasm_memory_size(0) * 65536 - 4);", "outside its memory"),
+            ("return &rows;", "return (void *)-4;", "outside its memory"),
+            ("sounds = each(i);", "if (i == 5) *(int *)&rows.output[1][i] = 0x7fc00000;", "not a number at 0"),
+            ("sounds = each(i);", "if (i == 5) *(int *)&rows.wet[1][i] = 0x7fc00000;", "not a number at 0"),
+            ("sounds = each(i);", "*(int *)&rows.level = 0x7f800000;", "not a number at 0"),
+            ("sounds = each(i);", "if (i == 5) *(int *)&rows.output[0][i] = 0x7f800000;", "not a number at 0"),
+        ] {
+            let source = std.text.replace(std.text.replace(std.text.replace(SOURCE, "TEXT", "output wet Wet\\ncontrol level k-rate 0 1 ratio Level"), "MEMORY", "float wet[2][FRAMES], level;"), "BODY", "return 0;")
+            assert source.contains(from)
+            let block = render_tests.compiled("wrong.c", std.text.replace(source, from, to))?
+            let said = try {
+                let _ = render.play(block, render.Pace { rate: RATE }, [], [], [], .Some(0.01), 0.0)?
+                ""
+            } catch { compile.Failed { reason } => reason }
+            assert said.contains(why)
+        }
+        let old = render_tests.compiled("old.c", """
+            __attribute__((export_name("describe"))) const char *describe(void) { return "about It."; }
+            static float rows[256];
+            __attribute__((export_name("prepare"))) float *prepare(float rate) { return rows; }
+            __attribute__((export_name("process"))) void process(void) {}
+            """)?
+        assert reason(checked(old)) == "its `process`: expected 0 results, got 1"
+    }
+}

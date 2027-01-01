@@ -1,0 +1,100 @@
+namespace compile
+
+pub struct Failed { pub reason: str }
+
+/// The same, and where it went wrong.
+pub fn Failed.at(own: Failed, place: str) -> Failed { Failed { reason: "$place: ${own.reason}" } }
+
+pub struct File { pub name: str, pub text: str }
+
+/// What a block is made with: the files of `sdk/`.
+pub const SDK: [str; 4] = ["package.blood", "rows.blood", "block.blood", "block.h"]
+
+/// Compiles one source file to a block. `work` is an empty folder for what is made on the way.
+pub fn block(source: str, sdk: [File], work: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    try {
+        std.sys.Fs.make_dir_all("$work/block")?
+        for file in sdk { std.sys.write_text("$work/block/${file.name}", file.text)? }
+    } catch { e => fail Failed { reason: "$e" } }
+    match std.path.extension(source) ?? "" {
+        "blood" => blood(source, work, out)?,
+        "c" => c(source, work, out)?,
+        _ => fail Failed {
+            reason: "$source: only .blood and .c build here. Any other language works too: compile it to one .wasm with the exports of the contract"
+        },
+    }
+}
+
+/// The name of a block is that of its file.
+pub fn name(source: str) -> str {
+    let file = std.path.file_name(source) ?? ""
+    file[..std.text.rfind(file, ".") ?? file.len()].clone()
+}
+
+fn blood(source: str, work: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let name = name(source)
+    try {
+        std.sys.Fs.make_dir_all("$work/source")?
+        std.sys.write_text("$work/workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"block\", \"source\"]\n}\n")?
+        std.sys.write_text("$work/source/package.blood", MANIFEST)?
+        std.sys.write_text("$work/source/exports.blood", std.text.replace(EXPORTS, "NAME", name))?
+        let _ = std.sys.Fs.copy_file(source, "$work/$COPY")?
+    } catch { e => fail Failed { reason: "$e" } }
+    run("blood", ["build", "source", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "block.wasm"], work) catch { e => fail Failed { reason: std.text.replace(e.reason, COPY, source) } }
+    std.sys.Fs.rename("$work/block.wasm", out) catch { e => fail Failed { reason: "$e" } }
+}
+
+/// Where the source goes, whatever its name is, so that it is never one of the files next to it.
+const COPY: str = "source/block_source.blood"
+
+const MANIFEST: str = """
+    Package {
+        name: "source"
+        caps: []
+        deps: [Dep { name: "block", allow_ffi: true }]
+        ffi: Ffi { symbols: ["describe", "samples", "prepare", "latency", "reset", "process", "process_frames"] }
+    }
+    """
+
+/// The exports of the contract.
+const EXPORTS: str = """
+    namespace exports
+
+    @export("describe")
+    pub fn describe() -> u32 { provide { block.Memory } { block.describe(block.Of<NAME.Block> {}) } }
+
+    @export("samples")
+    pub fn samples(count: u32, bytes: u32) -> u32 { provide { std.Unsafe, block.Memory } { block.samples(count, bytes) } }
+
+    @export("prepare")
+    pub fn prepare(rate: f32) -> u32 { provide { std.Unsafe, block.Memory } { block.prepare(block.Of<NAME.Block> {}, rate) } }
+
+    @export("latency")
+    pub fn latency() -> u32 { provide { std.Unsafe } { block.latency(block.Of<NAME.Block> {}) } }
+
+    @export("reset")
+    pub fn reset() -> u32 { provide { std.Unsafe } { block.reset(block.Of<NAME.Block> {}) } }
+
+    @export("process")
+    pub fn process() -> u32 { provide { std.Unsafe } { block.process(block.Of<NAME.Block> {}, 128) } }
+
+    @export("process_frames")
+    pub fn process_frames(frames: u32) -> u32 { provide { std.Unsafe } { block.process(block.Of<NAME.Block> {}, frames) } }
+    """
+
+fn c(source: str, work: str, out: str) needs { std.sys.Process } fails { Failed } {
+    run("clang", [
+        "--target=wasm32", "-O3", "-ffast-math", "-msimd128", "-mbulk-memory", "-nostdlib", "-Wall",
+        "-Wl,--no-entry", "-I", "$work/block", source.clone(), "-o", out.clone(),
+    ], "")?
+}
+
+fn run(program: str, args: [str], cwd: str) needs { std.sys.Process } fails { Failed } {
+    let command = std.sys.Command { args: [arg.clone() for arg in args], cwd: cwd.clone(), ..std.sys.command(program) }
+    try {
+        let _ = std.sys.Process.run(command)?
+    } catch {
+        std.sys.Nonzero { output } => fail Failed { reason: "${output.stdout}${output.stderr}" },
+        e => fail Failed { reason: "$e" },
+    }
+}

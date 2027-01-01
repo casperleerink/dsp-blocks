@@ -1,0 +1,882 @@
+namespace synth
+
+/// A synth to shape your own sounds with, from warm analog to glass, wood, bells and machines,
+/// played as a person would. Velocity is effort: louder, brighter and rougher together, so move it
+/// within a note.
+@repr(C) @derive(Copy, block.Rows)
+@block.Rows(starts: """
+    lead shape2=3.4 level2=0.8 cutoff=1700 env=1.4 env_attack=0.05 attack=0.035 decay=0.5 solo=1 touch=1 vibrato=13: Round and singing, for a slow melody. Overlap the notes of a phrase
+    bass shape=2.2 shape2=3 level2=0.8 cutoff=900 follow=0.3 resonance=0.3 feedback=0.35 drive=6 env=3 env_decay=0.45 attack=0.003 sustain=0.65 release=0.12 solo=1 touch=0.8: Thick, with a bite at every start. Overlap some notes to slide
+    pad shape=2.4 level2=0.9 unison=5 spread=0.4 sub=0.15 noise=0.02 cutoff=1500 follow=0.35 env=0 attack=1.6 sustain=1 release=8 touch=0.8 analog=0.4: Wide and dark. It opens as the velocity swells within each chord
+    glass shape=0 shape2=0 tune2=21.7 level2=0.06 fm=0.11 cutoff=9000 follow=0 resonance=0 env=2.6 env_decay=1.1 attack=0.001 decay=5 sustain=0 release=7 touch=0.8 analog=0.25: Clear and struck. Soft notes are pure, hard ones clang
+    machine shape2=3.5 tune2=12.1 level2=0.6 unison=3 sub=0.3 sync=2.6 fold=0.1 cutoff=1300 follow=0 resonance=0.3 feedback=0.2 drive=3 env=0 attack=0.8 sustain=1 release=9 solo=1 touch=0.8: Huge and low, at 30 to 60 Hz. Move sync, fold and cutoff over many seconds
+    pluck shape=3.35 tune2=12.05 level2=0.45 cutoff=1200 follow=0.6 resonance=0.25 env=2.6 env_decay=0.3 attack=0.001 decay=0.7 sustain=0 release=0.6 touch=1 body=0.45 strike=0.35 material=1.25 ring=1.6 damp=0.4: Short and quick, for patterns. Move the cutoff over the pattern
+    wood level=0 level2=0 strike=1 body=1 material=2 cutoff=2600 ring=1.1 damp=0.4 touch=1 analog=0.3: Struck bars. Most hits soft, a few hard
+    bells level=0 level2=0 strike=1 body=1 material=2.7 cutoff=2600 ring=5.6 damp=0.2 touch=1 analog=0.3: Struck metal. For a deep one: low notes, material=3.3, ring=11, cutoff=900
+    pipe level2=0.3 noise=0.8 cutoff=3000 env_decay=0.12 attack=0.05 decay=0.5 sustain=0.9 solo=1 glide=0.09 touch=1 vibrato=14 body=0.8 material=0.12 ring=0.3 damp=0.18 analog=0.4: Blown, with breath. Swell each note
+    bowl shape2=1 level2=0.5 noise=1 unison=2 spread=0.2 cutoff=4500 env=0 attack=1.2 sustain=1 release=4 body=0.9 material=2.4 ring=5.6 damp=0.12 analog=0.4: Rubbed until it sings. Long chords, with the material moving slowly
+    """)
+pub struct Rows {
+    /// The wave: 0 sine, 1 triangle, 2 saw, 3 square, 4 a thin pulse, and all between
+    @block.Rows(default: "2", min: "0", max: "4", unit: "kind")
+    pub shape: [f32; 128]
+    /// How loud this wave is. With this, level2, sub and noise at 0 only the strike is left
+    @block.Rows(default: "1", min: "0", max: "1", unit: "ratio")
+    pub level: [f32; 128]
+    /// The second wave, as shape
+    @block.Rows(default: "2", min: "0", max: "4", unit: "kind")
+    pub shape2: [f32; 128]
+    /// How loud the second wave is
+    @block.Rows(default: "0.7", min: "0", max: "1", unit: "ratio")
+    pub level2: [f32; 128]
+    /// The second wave against the note: 0.07 beats slowly, 7 a fifth, 21.7 the clang of glass
+    @block.Rows(default: "0.07", min: "-36", max: "48", unit: "semitones")
+    pub tune2: [f32; 128]
+    /// The second wave shakes the first, best with shape 0: 0.1 glass, 0.3 metal, 1 a machine
+    @block.Rows(default: "0", min: "0", max: "2", unit: "ratio")
+    pub fm: [f32; 128]
+    /// The first wave starts over within each turn of the note, for a tearing edge. Best when it
+    /// moves
+    @block.Rows(default: "1", min: "1", max: "8", unit: "ratio")
+    pub sync: [f32; 128]
+    /// Folds the peaks of the first wave back in: hollow, then buzzing
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub fold: [f32; 128]
+    /// A sine an octave below
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub sub: [f32; 128]
+    /// Air
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub noise: [f32; 128]
+    /// How many of both waves
+    @block.Rows(default: "1", min: "1", max: "8", unit: "count")
+    pub unison: [f32; 128]
+    /// How far these are apart, in tune and from left to right
+    @block.Rows(default: "0.25", min: "0", max: "1", unit: "ratio")
+    pub spread: [f32; 128]
+    /// The analog filter of each note, as it is at middle C
+    @block.Rows(default: "2000", min: "20", max: "20000", unit: "Hz")
+    pub cutoff: [f32; 128]
+    /// A peak at the cutoff. From 0.95 it sings by itself
+    @block.Rows(default: "0.15", min: "0", max: "1", unit: "ratio")
+    pub resonance: [f32; 128]
+    /// The filter keeps 0 the lows, 1 a band, 2 the highs
+    @block.Rows(default: "0", min: "0", max: "2", unit: "kind")
+    pub kind: [f32; 128]
+    /// How far the cutoff goes along with the note
+    @block.Rows(default: "0.5", min: "0", max: "1", unit: "ratio")
+    pub follow: [f32; 128]
+    /// Pushes the waves into the filter: 6 is warm, 20 tears
+    @block.Rows(default: "0", min: "0", max: "36", unit: "dB")
+    pub drive: [f32; 128]
+    /// What leaves the filter goes in again: 0.3 fatter, 0.6 it growls, 1 it fights back
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub feedback: [f32; 128]
+    /// How much brighter a note begins: its cutoff, and with it fm and fold
+    @block.Rows(default: "1", min: "-6", max: "8", unit: "octaves")
+    pub env: [f32; 128]
+    /// Until it is brightest
+    @block.Rows(default: "0", min: "0", max: "10", unit: "s")
+    pub env_attack: [f32; 128]
+    /// From there until all of that is gone
+    @block.Rows(default: "0.6", min: "0.01", max: "20", unit: "s")
+    pub env_decay: [f32; 128]
+    /// Until it is loudest
+    @block.Rows(default: "0.01", min: "0", max: "10", unit: "s")
+    pub attack: [f32; 128]
+    /// From there down to sustain
+    @block.Rows(default: "1", min: "0.01", max: "30", unit: "s")
+    pub decay: [f32; 128]
+    /// How loud it stays while held
+    @block.Rows(default: "0.8", min: "0", max: "1", unit: "ratio")
+    pub sustain: [f32; 128]
+    /// From the end of the note until silence
+    @block.Rows(default: "0.3", min: "0.01", max: "30", unit: "s")
+    pub release: [f32; 128]
+    /// 1: one note at a time, and notes that overlap slide into each other
+    @block.Rows(default: "0", min: "0", max: "1", unit: "on")
+    pub solo: [f32; 128]
+    /// How long such a slide takes
+    @block.Rows(default: "0.06", min: "0", max: "2", unit: "s")
+    pub glide: [f32; 128]
+    /// The hand of a player: how much velocity does, and how it leans into long notes
+    @block.Rows(default: "0.6", min: "0", max: "1", unit: "ratio")
+    pub touch: [f32; 128]
+    /// How wide, through a whole phrase: 13 for a voice. Give single notes more or less
+    @block.Rows(default: "0", min: "0", max: "200", unit: "cents")
+    pub vibrato: [f32; 128]
+    /// How much goes through a body that rings, tuned to the note: its waves and air blow or rub it
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub body: [f32; 128]
+    /// Hits the body as the note begins. The cutoff is how hard the mallet is: 500 felt, 4000 metal
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub strike: [f32; 128]
+    /// The body: 0 a tube, 1 a string, 2 a bar, 3 a bell, 4 a skin, and all between
+    @block.Rows(default: "1", min: "0", max: "4", unit: "kind")
+    pub material: [f32; 128]
+    /// The body against the note
+    @block.Rows(default: "0", min: "-36", max: "36", unit: "semitones")
+    pub body_tune: [f32; 128]
+    /// How long the body rings at middle C. Higher notes ring shorter
+    @block.Rows(default: "2", min: "0.02", max: "60", unit: "s")
+    pub ring: [f32; 128]
+    /// How much sooner its highs die: 0.1 glass, 0.3 metal, 0.6 wood, 0.9 a hand on it
+    @block.Rows(default: "0.3", min: "0", max: "1", unit: "ratio")
+    pub damp: [f32; 128]
+    /// Old parts: every note a little off in its own way. 0 exact, 1 worn out
+    @block.Rows(default: "0.5", min: "0", max: "1", unit: "ratio")
+    pub analog: [f32; 128]
+    pub voices: [block.Voice; 16]
+    @block.Rows(step: "32")
+    pub frames: u32
+}
+
+/// How often the player and the envelopes are read. The sound glides in between.
+const STEP: u64 = 32
+/// The sound is made at a higher rate, so all that bends it stays free of grit. This many samples
+/// are in a step then.
+const FAST: u64 = STEP * block.TIMES
+/// Notes go through their filters four at a time.
+const GROUP: u64 = 4
+const NOTES: u64 = 16
+const COPIES: u64 = 8
+const PARTIALS: u64 = 48
+
+/// How far through a step each of its samples is.
+const ALONG: [f32; 128] = along()
+
+fn along() -> [f32; 128] {
+    let along = [0.0f32; 128]
+    for i in 0..FAST { along[i] = (i + 1).to_f32() / FAST.to_f32() }
+    along
+}
+
+/// What is over 0. The `max` of `f32` minds what is no number, which is slower.
+@inline(always)
+fn above(x: f32) -> f32 { if x > 0.0 { x } else { 0.0 } }
+
+@inline(always)
+fn below(x: f32, most: f32) -> f32 { if x < most { x } else { most } }
+
+pub struct Block {
+    rate: f32
+    onsets: [f32; 16] = [0.0; 16]
+    /// When each note of the host began, as a count, or 0 when it is not held.
+    begun: [u32; 16] = [0; 16]
+    count: u32 = 0
+    groups: Vec<Group>
+    ends: [End; 2]
+    analog: f32 = 0.0
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block {
+        Block {
+            rate
+            groups: Vec.from_fn(NOTES / GROUP) { group => Group { players: Vec.from_fn(GROUP) { index => Player.new(group * GROUP + index) } } }
+            ends: [End { down: block.Oversampled.new() }, End { down: block.Oversampled.new() }]
+        }
+    }
+
+    fn reset(mut own: Block) -> bool {
+        own.onsets = [0.0; 16]
+        own.begun = [0; 16]
+        own.count = 0
+        own.analog = 0.0
+        for number in 0..NOTES / GROUP { own.groups[number].clear(number) }
+        for end in mut own.ends {
+            end.down.clear()
+            end.top = 0.0
+            end.offset = 0.0
+        }
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        for step in 0..rows.frames.to_u64() / STEP {
+            let start = step * STEP
+            let end = start + STEP - 1
+            // The last note that is still held.
+            let last = 0u64
+            for n in 0..NOTES {
+                if rows.voices[n].onset[end] != own.onsets[n] {
+                    own.onsets[n] = rows.voices[n].onset[end]
+                    own.count += 1
+                    own.begun[n] = own.count
+                }
+                if rows.voices[n].gate[end] < 0.5 { own.begun[n] = 0 }
+                if own.begun[n] > own.begun[last] { last = n }
+            }
+            let solo = rows.solo[end] > 0.5
+            let all = [[0.0f32; 128]; 2]
+            for number in 0..NOTES / GROUP {
+                let sounds = false
+                for place in 0..GROUP {
+                    let index = number * GROUP + place
+                    let row = if solo { last } else { index }
+                    let note = if solo && index > 0 { 0 } else { own.begun[row] }
+                    if own.groups[number].play(place, note, row, rows, end, own.rate) { sounds = true }
+                }
+                if sounds { own.groups[number].sound(mut all) }
+            }
+            for side in 0..2 {
+                own.ends[side].finish(all[side], own.analog, rows.analog[end], own.rate, mut output[side][start..=end])
+            }
+            own.analog = rows.analog[end]
+        }
+        own.groups.any({ group => group.players.any({ player => player.sounds }) }) || block.heard(output)
+    }
+}
+
+/// The one circuit all notes leave through, on one side.
+struct End { down: block.Oversampled, top: f32 = 0.0, offset: f32 = 0.0 }
+
+/// A chord pushes the last circuit harder than a note does, and it lets fewer highs through.
+fn End.finish(mut own: End, all: [f32; 128], was: f32, analog: f32, rate: f32, mut output: [f32]) {
+    let top = block.glide_hz(4700.0 / analog.max(0.1), rate)
+    let slow = block.glide_hz(12.0, rate)
+    let fast = 0u64
+    for made in mut output {
+        let x = own.down.next(0.0) { _ =>
+            let push = block.mix(was, analog, ALONG[fast]).max(0.01)
+            let rest = block.bend(0.22 * push)
+            let bent = (block.bend(push * all[fast] + 0.22 * push) - rest) / (push * (1.0 - rest * rest))
+            fast += 1
+            bent
+        }
+        own.offset += slow * (x - own.offset)
+        own.top += top * (x - own.offset - own.top)
+        made = own.top
+    }
+}
+
+/// Four players and their filters.
+struct Group {
+    players: Vec<Player>
+    /// Left and right, each with what left the filters last, and the part of it that stands still.
+    ladders: [block.Ladders; 2] = [block.Ladders.new(); 2]
+    made: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    rest: [[f32; 4]; 2] = [[0.0; 4]; 2]
+}
+
+fn Group.clear(mut own: Group, number: u64) {
+    for index in 0..GROUP { own.players[index] = Player.new(number * GROUP + index) }
+    own.ladders = [block.Ladders.new(); 2]
+    own.made = [[0.0; 4]; 2]
+    own.rest = [[0.0; 4]; 2]
+}
+
+/// Gives whether the player makes any sound.
+fn Group.play(mut own: Group, place: u64, note: u32, row: u64, rows: Rows, i: u64, rate: f32) -> bool {
+    let slept = !own.players[place].sounds
+    own.players[place].play(note, row, rows, i, rate)
+    if slept && own.players[place].sounds {
+        for side in 0..2 {
+            own.ladders[side].clear(place)
+            own.made[side][place] = 0.0
+            own.rest[side][place] = 0.0
+        }
+    }
+    own.players[place].sounds
+}
+
+fn Group.sound(mut own: Group, mut all: [[f32; 128]; 2]) {
+    let waves = [[[0.0f32; 128]; 2]; 4]
+    for n in 0..GROUP { if own.players[n].sounds { own.players[n].sound(mut waves[n]) } }
+    for side in 0..2 { own.filter(side, mut waves) }
+    for n in 0..GROUP {
+        let (from, to) = (own.players[n].last.body, own.players[n].next.body)
+        if own.players[n].sounds && from + to > 0.0 {
+            own.players[n].body.sound(mut waves[n], from, to)
+        } else if own.players[n].body.loud > 0.0 {
+            own.players[n].body = Body {}
+        }
+        for side in 0..2 { for i in 0..FAST { all[side][i] += waves[n][side][i] } }
+    }
+}
+
+fn Group.filter(mut own: Group, side: u64, mut waves: [[[f32; 128]; 2]; 4]) {
+    // Where each part of the filters is, and how far it goes in a sample.
+    let (now, step) = ([block.fours(0.0); 8], [block.fours(0.0); 8])
+    for part in 0..8 {
+        let (from, to) = ([0.0f32; 4], [0.0f32; 4])
+        for n in 0..GROUP {
+            from[n] = own.players[n].last.filter(side)[part]
+            to[n] = (own.players[n].next.filter(side)[part] - from[n]) / FAST.to_f32()
+        }
+        now[part] = std.simd.f32x4.from_array(from)
+        step[part] = std.simd.f32x4.from_array(to)
+    }
+    let made = std.simd.f32x4.from_array(own.made[side])
+    let rest = std.simd.f32x4.from_array(own.rest[side])
+    for i in 0..FAST {
+        for part in 0..8 { now[part] = now[part] + step[part] }
+        let wave = std.simd.f32x4.from_array([waves[0][side][i], waves[1][side][i], waves[2][side][i], waves[3][side][i]])
+        let around = now[1] * (made - rest)
+        let x = now[0] * wave + around / (block.fours(1.0) + around.abs())
+        let parts = own.ladders[side].next(x, now[2], now[3])
+        made = now[4] * parts.low + now[5] * parts.band + now[6] * parts.high
+        rest = rest + block.fours(0.0004) * (made - rest)
+        let out = made * now[7]
+        for n in 0..GROUP { waves[n][side][i] = out.lane(n) }
+    }
+    own.made[side] = made.to_array()
+    own.rest[side] = rest.to_array()
+}
+
+struct Player {
+    chance: block.Noise
+    parts: Parts
+    /// The note of the host it plays, and when that began.
+    row: u64
+    note: u32 = 0
+    sounds: bool = false
+    /// Seconds in this note, and in this phrase.
+    now: f32 = 0.0
+    phrase: f32 = 0.0
+    /// How far away the slide into this note started, in octaves.
+    slid: f32 = 0.0
+    octave: f32 = 0.0
+    effort: f32 = 0.0
+    turned: f32 = 0.0
+    level: Envelope = Envelope {}
+    bright: Envelope = Envelope {}
+    phase: [[f32; 8]; 2] = [[0.0; 8]; 2]
+    sub: f32 = 0.0
+    body: Body = Body {}
+    last: Moment = Moment {}
+    next: Moment = Moment {}
+}
+
+/// The parts of one voice: no two are quite the same, and heat moves them a little.
+struct Parts {
+    cents: [f32; 2]
+    cutoff: f32
+    slow: f32
+    level: f32
+    shape: f32
+    peak: f32
+    env: f32
+    seat: f32
+    heat: [Wander; 4] = [Wander {}; 4]
+}
+
+/// Wanders around 0, about 1 at its widest.
+@derive(Copy)
+struct Wander { to: f32 = 0.0, half: f32 = 0.0, at: f32 = 0.0 }
+
+fn Wander.next(mut own: Wander, mut chance: block.Noise, seconds: f32) -> f32 {
+    if chance.next().abs() < 0.8 * seconds { own.to = 1.4 * chance.next() }
+    own.half += (own.to - own.half) * (seconds / 0.5)
+    own.at += (own.half - own.at) * (seconds / 0.5)
+    own.at
+}
+
+@derive(Copy)
+struct Envelope { level: f32 = 0.0, fell: bool = false }
+
+@derive(Copy)
+struct Times { attack: f32, decay: f32, sustain: f32, release: f32 }
+
+/// Bends like a capacitor that fills and empties.
+fn Envelope.next(mut own: Envelope, held: bool, times: Times, seconds: f32) -> f32 {
+    if !held {
+        own.level -= own.level * falls(times.release, seconds)
+    } else if own.fell {
+        own.level += (times.sustain - own.level) * falls(times.decay, seconds)
+    } else {
+        own.level += (1.25 - own.level) * (1.0 - (-1.6 * seconds / times.attack.max(1e-4)).exp())
+        if own.level >= 1.0 { own = Envelope { level: 1.0, fell: true } }
+    }
+    own.level
+}
+
+/// How much is gone after some seconds of what falls 60 dB in a time.
+fn falls(time: f32, seconds: f32) -> f32 { 1.0 - (-6.9 * seconds / time.max(1e-3)).exp() }
+
+/// What the player does at one moment.
+@derive(Copy)
+struct Hand {
+    effort: f32
+    /// In cents.
+    vibrato: f32
+    /// How far it lets go between two notes of a slide.
+    dip: f32
+}
+
+/// Everything about the sound of a note at one moment.
+@derive(Copy)
+struct Moment {
+    /// Turns in a fast sample, of both waves.
+    turn: [[f32; 8]; 2] = [[0.0; 8]; 2]
+    gains: [[f32; 8]; 2] = [[0.0; 8]; 2]
+    /// Turns of the sub in a fast sample.
+    sub: f32 = 0.0
+    waves: [Wave; 2] = [Wave {}; 2]
+    /// How loud the first and the second wave, the sub and the air are.
+    mix: [f32; 4] = [0.0; 4]
+    fm: f32 = 0.0
+    sync: f32 = 0.0
+    fold: f32 = 0.0
+    wide: f32 = 0.0
+    g: f32 = 0.0
+    resonance: f32 = 0.0
+    kinds: [f32; 3] = [0.0; 3]
+    push: f32 = 0.0
+    feedback: f32 = 0.0
+    out: [f32; 2] = [0.0; 2]
+    body: f32 = 0.0
+}
+
+/// What the filter on one side hears of it.
+fn Moment.filter(own: Moment, side: u64) -> [f32; 8] {
+    [own.push, own.feedback, own.g, own.resonance, own.kinds[0], own.kinds[1], own.kinds[2], own.out[side]]
+}
+
+fn Player.new(index: u64) -> Player {
+    let chance = block.Noise.new(index.to_u32() * 2711 + 17)
+    for _ in 0..8 { let _ = chance.next() }
+    // Some are always worse than the rest.
+    let bad = if index % 7 == 5 { 1.8f32 } else { 1.0f32 }
+    let off = [9.0f32, 9.0, 0.32, 0.36, 1.4, 0.12, 0.08, 0.16]
+    for most in mut off { most *= bad * chance.next() }
+    let seat = 0.45 * ((index * 5 % 16).to_f32() / 7.5 - 1.0)
+    let parts = Parts {
+        cents: [off[0], off[1]], cutoff: off[2], slow: off[3], level: off[4], shape: off[5], peak: off[6], env: off[7], seat
+    }
+    Player { chance, parts, row: index }
+}
+
+/// Follows the note in `row` of the host, where 0 is none.
+fn Player.play(mut own: Player, note: u32, row: u64, rows: Rows, i: u64, rate: f32) {
+    let held = note > 0
+    if !held && own.level.level < 1e-4 && own.body.loud < 3e-5 {
+        own.note = 0
+        own.sounds = false
+        own.last = Moment {}
+        own.next = Moment {}
+        return
+    }
+    // A note that overlaps, or that was held all along.
+    let slides = held && own.note > 0 && row != own.row
+        && (note < own.note || overlap(rows.voices[own.row].gate[i + 1 - STEP..=i], rows.voices[row].gate[i + 1 - STEP..=i]))
+    let starts = held && !slides && note != own.note
+    own.note = note
+    if held { own.row = row }
+    let (octave, velocity) = (rows.voices[own.row].freq[i].log2(), rows.voices[own.row].velocity[i])
+    if starts {
+        own.begin(rows, i)
+        own.effort = velocity
+    }
+    if slides {
+        own.now = 0.0
+        own.slid = own.octave - octave
+    }
+
+    let seconds = STEP.to_f32() / rate
+    let heat = [0.0f32; 4]
+    for n in 0..4 { heat[n] = own.parts.heat[n].next(mut own.chance, seconds) }
+    let hand = own.hand(rows, i, octave, velocity, heat[3], seconds)
+
+    let analog = rows.analog[i]
+    let touch = rows.touch[i]
+    let slow = (analog * own.parts.slow).exp()
+    let sooner = block.mix(1.0, (1.7 - 1.1 * velocity).max(0.4), touch)
+    let loudness = Times { attack: rows.attack[i] * slow * sooner, decay: rows.decay[i] * slow, sustain: rows.sustain[i], release: rows.release[i] * slow }
+    let level = own.level.next(held, loudness, seconds)
+    let brightness = Times { attack: rows.env_attack[i] * slow, decay: rows.env_decay[i] * slow, sustain: 0.0, release: 0.0 }
+    let env = own.bright.next(true, brightness, seconds)
+    let bright = rows.env[i] * (1.0 + analog * own.parts.env) * env
+        + 2.6 * touch * (hand.effort - 0.6)
+        - 0.35 * hand.dip
+        + 0.0045 * hand.vibrato
+
+    let to = own.waves(rows, i, hand, bright, heat, rate)
+    let octaves = rows.cutoff[i].log2()
+        + rows.follow[i] * (own.octave - std.f32.log2(261.63))
+        + bright
+        + analog * (own.parts.cutoff + 0.2 * heat[2])
+    let cutoff = octaves.exp2().clamp(10.0, 24000.0)
+    let resonance = rows.resonance[i] * (1.0 + analog * own.parts.peak)
+    let tuning = block.Tuning.new(cutoff, resonance, rate * block.TIMES.to_f32())
+    to.g = tuning.g
+    to.resonance = tuning.resonance
+    for kind in 0..3 { to.kinds[kind] = above(1.0 - (rows.kind[i] - kind.to_f32()).abs()) }
+    to.feedback = 1.5 * rows.feedback[i]
+    let rough = rows.drive[i] + 9.0 * touch * above(hand.effort - 0.24)
+    to.push = block.gain(rough) * block.mix(0.06, 0.5, analog)
+
+    let pan = if rows.solo[i] > 0.5 { 0.0 } else { analog * own.parts.seat }
+    let loud = block.mix(0.5 + 0.5 * velocity, 1.2 * hand.effort, touch)
+        * block.gain(analog * own.parts.level - 2.0 * hand.dip + 0.03 * hand.vibrato)
+    let sides = [loud * (1.0 - pan).sqrt(), loud * (1.0 + pan).sqrt()]
+    // What the filter takes off a sound it bends comes back here.
+    let back = 0.22 * level * (1.0 + (to.push / 0.6) * (to.push / 0.6)).sqrt() / to.push
+    to.out = [sides[0] * back, sides[1] * back]
+    to.body = rows.body[i]
+    // It turns by itself, so how fast is only read now and then.
+    if to.body > 0.0 && (starts || i + 1 == rows.frames.to_u64()) {
+        let cents = 100.0 * rows.body_tune[i] + analog * own.parts.cents[0] + hand.vibrato
+        own.body.tune((own.octave + cents / 1200.0).exp2(), to.mix[3], rows, i, rate)
+    }
+    if to.body > 0.0 && starts {
+        let strike = 0.13 * rows.strike[i]
+        own.body.strike([strike * sides[0], strike * sides[1]], cutoff, rate)
+    }
+    own.last = if own.sounds { own.next } else { Moment { out: [0.0; 2], ..to } }
+    own.next = to
+    own.sounds = true
+}
+
+fn overlap(a: [f32], b: [f32]) -> bool {
+    for i in 0..a.len { if a[i] > 0.5 && b[i] > 0.5 { return true } }
+    false
+}
+
+fn Player.begin(mut own: Player, rows: Rows, i: u64) {
+    if !own.sounds {
+        own.body = Body {}
+        own.level.level = 0.0
+        own.bright.level = 0.0
+        own.phrase = 0.0
+    }
+    if own.level.level < 1e-3 {
+        // The waves of old parts never stop, so they are anywhere.
+        let far = if rows.unison[i] < 1.5 { 0.5 * rows.analog[i] } else { 1.0 }
+        own.sub = 0.0
+        for wave in 0..2 { for copy in 0..COPIES { own.phase[wave][copy] = (0.5 + 0.5 * own.chance.next()) * far } }
+    }
+    own.now = 0.0
+    own.slid = 0.0
+    own.level.fell = false
+    own.bright.fell = false
+    // Nobody hits the same spot twice.
+    own.body.spot = 0.19 + 0.09 * rows.touch[i] * own.chance.next()
+}
+
+/// One effort moves loudness, brightness and roughness together.
+fn Player.hand(mut own: Player, rows: Rows, i: u64, octave: f32, velocity: f32, wobble: f32, seconds: f32) -> Hand {
+    let (now, touch) = (own.now, rows.touch[i])
+    // It leans into a note that turns out to be long, then lets go of it a little.
+    let lean = if rows.solo[i] > 0.5 {
+        -0.12 * block.smooth(0.05, 0.3, now) + 0.26 * block.smooth(0.35, 1.2, now) - 0.18 * block.smooth(1.3, 2.8, now)
+    } else {
+        -0.14 + 0.2 * block.smooth(0.1, 1.5, now) - 0.14 * block.smooth(1.6, 3.2, now)
+    }
+    own.effort += (velocity * (1.0 + touch * lean) - own.effort) * (seconds / 0.035).min(1.0)
+
+    // A wider slide takes longer, as a hand does, and eases off on the way.
+    let wide = (12.0 * own.slid).abs().min(9.0)
+    let slides = rows.glide[i] * (0.7 + 0.11 * wide)
+    own.octave = octave + own.slid * (1.0 - block.smooth(0.0, slides.max(1e-3), now))
+    let slid = if own.slid == 0.0 { 0.0 } else { touch }
+    let dip = slid * block.smooth(0.0, 0.02, now) * (1.0 - block.smooth(0.03, 0.12, now))
+    if now > slides.max(0.12) { own.slid = 0.0 }
+
+    // It belongs to the phrase: one that starts anew on each note sounds like a machine.
+    let depth = (0.35 + 0.8 * own.effort) * block.smooth(0.1, 0.9, own.phrase)
+    own.turned = (own.turned + (5.0 + 0.4 * depth + 0.4 * wobble) * seconds).fract()
+    let vibrato = block.sine(own.turned) * depth * rows.vibrato[i]
+    own.now += seconds
+    own.phrase += seconds
+    Hand { effort: own.effort, vibrato, dip }
+}
+
+/// How many turns some cents above the note are in a fast sample.
+fn Player.turns(own: Player, cents: f32, rate: f32) -> f32 {
+    let hz = (own.octave + cents / 1200.0).exp2()
+    (hz / (rate * block.TIMES.to_f32())).min(0.24)
+}
+
+fn Player.waves(own: Player, rows: Rows, i: u64, hand: Hand, bright: f32, heat: [f32; 4], rate: f32) -> Moment {
+    let analog = rows.analog[i]
+    let copies = rows.unison[i].round()
+    let spread = rows.spread[i]
+    let cents = [0.0f32; 2]
+    for wave in 0..2 { cents[wave] = analog * (own.parts.cents[wave] + 3.0 * heat[wave]) + hand.vibrato }
+    let to = Moment { sub: own.turns(cents[0] - 1200.0, rate) }
+    let tunes = [0.0f32, 100.0 * rows.tune2[i]]
+    for copy in 0..copies.to_u64() {
+        let place = if copies > 1.0 { 2.0 * copy.to_f32() / (copies - 1.0) - 1.0 } else { 0.0 }
+        // Not evenly apart, or they beat together.
+        let place = place * (0.75 + 0.25 * place.abs())
+        for wave in 0..2 { to.turn[wave][copy] = own.turns(cents[wave] + tunes[wave] + 50.0 * spread * place, rate) }
+        // The outer ones to the sides in turn.
+        let side = (if copy % 2 == 0 { place.abs() } else { -place.abs() }) * spread.sqrt()
+        to.gains[0][copy] = ((1.0 - side) / copies).sqrt()
+        to.gains[1][copy] = ((1.0 + side) / copies).sqrt()
+    }
+    let shapes = [rows.shape[i], rows.shape2[i]]
+    // No two pulses of old parts are as wide.
+    for wave in 0..2 { to.waves[wave] = Wave.new(shapes[wave] + (if shapes[wave] > 2.0 { analog * own.parts.shape } else { 0.0 })) }
+    to.mix = [rows.level[i], rows.level2[i], rows.sub[i], rows.noise[i]]
+    let all = block.dot(to.mix, to.mix).sqrt().max(1e-3)
+    for part in mut to.mix { part /= all }
+    let more = (0.5 * bright).exp2()
+    to.fm = rows.fm[i] * more
+    to.fold = rows.fold[i] * more
+    to.sync = rows.sync[i]
+    to.wide = if copies > 1.0 { spread } else { 0.0 }
+    to
+}
+
+/// The waves, before the filter.
+fn Player.sound(mut own: Player, mut output: [[f32; 128]; 2]) {
+    let (from, to) = (own.last, own.next)
+    for copy in 0..COPIES {
+        if to.turn[0][copy] + from.turn[0][copy] == 0.0 { continue }
+        let turns = [[0.0f32; 128]; 2]
+        for wave in 0..2 {
+            let b = to.turn[wave][copy]
+            // A copy that joins has nothing before it.
+            let a = if from.turn[wave][copy] == 0.0 { b } else { from.turn[wave][copy] }
+            let start = own.phase[wave][copy]
+            for i in 0..FAST { turns[wave][i] = start + ALONG[i] * FAST.to_f32() * (a + 0.5 * ALONG[i] * (b - a)) }
+            own.phase[wave][copy] = turns[wave][FAST - 1].fract()
+        }
+        for i in 0..FAST { turns[1][i] -= turns[1][i].floor() }
+        let over = [1.0 / to.turn[1][copy].max(1e-6); 128]
+        let second = from.waves[1].glide(to.waves[1], turns[1], over)
+
+        let at = turns[0]
+        over = [1.0 / to.turn[0][copy].max(1e-6); 128]
+        if from.fm + to.fm > 0.0 {
+            for i in 0..FAST { at[i] += block.mix(from.fm, to.fm, ALONG[i]) * second[i] }
+            for i in 1..FAST { over[i] = 1.0 / below((at[i] - at[i - 1]).abs() + 1e-6, 0.45) }
+            over[0] = over[1]
+        }
+        for i in 0..FAST { at[i] -= at[i].floor() }
+        let jumps = [0.0f32; 128]
+        if from.sync + to.sync > 2.0 { sync(from.sync, to, mut at, mut over, mut jumps) }
+        let first = from.waves[0].glide(to.waves[0], at, over)
+        for i in 0..FAST { first[i] += jumps[i] }
+        if from.fold + to.fold > 0.0 {
+            for i in 0..FAST {
+                let fold = block.mix(from.fold, to.fold, ALONG[i])
+                let folded = block.sine(first[i] * (0.25 + 1.25 * fold) + 0.08 * fold)
+                first[i] = block.mix(first[i], folded, below(8.0 * fold, 1.0))
+            }
+        }
+        for side in 0..2 {
+            let (a, b) = (from.gains[side][copy], to.gains[side][copy])
+            for i in 0..FAST {
+                output[side][i] += block.mix(a, b, ALONG[i])
+                    * (block.mix(from.mix[0], to.mix[0], ALONG[i]) * first[i] + block.mix(from.mix[1], to.mix[1], ALONG[i]) * second[i])
+            }
+        }
+    }
+    if from.mix[2] + to.mix[2] + from.mix[3] + to.mix[3] > 0.0 {
+        for i in 0..FAST {
+            own.sub += to.sub
+            own.sub -= own.sub.floor()
+            let sub = block.sine(own.sub) * block.mix(from.mix[2], to.mix[2], ALONG[i])
+            let air = 1.6 * block.mix(from.mix[3], to.mix[3], ALONG[i])
+            let (a, b) = (own.chance.next(), own.chance.next())
+            output[0][i] += sub + air * a
+            output[1][i] += sub + air * block.mix(a, b, to.wide)
+        }
+    }
+}
+
+/// Starts the first wave over within each turn, which is a jump too.
+fn sync(from: f32, to: Moment, mut at: [f32; 128], mut over: [f32; 128], mut jumps: [f32; 128]) {
+    let wave = to.waves[0]
+    let end = to.sync.fract()
+    let (jump, own) = (0.0f32, 0.0f32)
+    // A whole number of turns ends where the wave jumps anyway.
+    if end > 1e-3 {
+        jump = 0.5 * (wave.plain(1e-4) - wave.plain(end))
+        // The jump the wave has by itself is already soft.
+        own = 0.5 * (wave.plain(1e-4) - wave.plain(1.0 - 1e-4))
+    }
+    for i in 0..FAST {
+        let after = above(1.0 - at[i] * over[i])
+        let before = above(1.0 - (1.0 - at[i]) * over[i])
+        jumps[i] = jump * before * before - (jump - own) * after * after
+        let sync = block.mix(from, to.sync, ALONG[i])
+        let inner = at[i] * sync
+        at[i] = inner - inner.floor()
+        over[i] /= sync
+    }
+}
+
+/// How much there is of each wave, and how wide the pulse.
+@derive(Copy)
+struct Wave { sine: f32 = 0.0, triangle: f32 = 0.0, saw: f32 = 0.0, pulse: f32 = 0.0, width: f32 = 0.0 }
+
+fn Wave.new(shape: f32) -> Wave {
+    let pulse = (shape - 2.0).clamp(0.0, 1.0)
+    let thin = (shape - 3.0).clamp(0.0, 1.0)
+    Wave {
+        sine: above(1.0 - shape.abs())
+        triangle: above(1.0 - (shape - 1.0).abs()) * 1.15
+        saw: if shape > 2.0 { 1.0 - 0.3 * pulse + 0.4 * thin } else { above(1.0 - (shape - 2.0).abs()) }
+        pulse: pulse * (0.7 + 0.4 * thin)
+        width: 0.5 * std.f32.pow(0.12, thin)
+    }
+}
+
+/// `at` is where in its turn it is, from 0 to 1, and `over` how many samples a turn takes.
+fn Wave.glide(from: Wave, to: Wave, at: [f32; 128], over: [f32; 128]) -> [f32; 128] {
+    let out = [0.0f32; 128]
+    if from.sine + to.sine > 0.0 {
+        for i in 0..FAST { out[i] += block.mix(from.sine, to.sine, ALONG[i]) * block.sine(at[i]) }
+    }
+    if from.triangle + to.triangle > 0.0 {
+        for i in 0..FAST { out[i] += block.mix(from.triangle, to.triangle, ALONG[i]) * triangle(at[i]) }
+    }
+    if from.saw + to.saw > 0.0 {
+        for i in 0..FAST { out[i] += block.mix(from.saw, to.saw, ALONG[i]) * saw(at[i], over[i]) }
+    }
+    if from.pulse + to.pulse > 0.0 {
+        for i in 0..FAST {
+            let later = at[i] + 1.0 - block.mix(from.width, to.width, ALONG[i])
+            out[i] -= block.mix(from.pulse, to.pulse, ALONG[i]) * saw(later - later.floor(), over[i])
+        }
+    }
+    out
+}
+
+/// One sample of it, without its jumps made soft.
+fn Wave.plain(own: Wave, at: f32) -> f32 {
+    let later = (at + 1.0 - own.width).fract()
+    own.sine * block.sine(at) + own.triangle * triangle(at) + own.saw * (1.0 - 2.0 * at) - own.pulse * (1.0 - 2.0 * later)
+}
+
+/// A falling saw. The jump is spread over the two samples around it.
+@inline(always)
+fn saw(t: f32, over: f32) -> f32 {
+    let after = above(1.0 - t * over)
+    let before = above(1.0 - (1.0 - t) * over)
+    1.0 - 2.0 * t - after * after + before * before
+}
+
+@inline(always)
+fn triangle(t: f32) -> f32 {
+    let quarter = t + 0.75
+    4.0 * (quarter - quarter.floor() - 0.5).abs() - 1.0
+}
+
+/// Something that rings: every partial is a point that turns, and gets nearer to the middle.
+/// The left and the right side are a little out of tune, so they beat as real bodies do.
+struct Body {
+    x: [[f32; 48]; 2] = [[0.0; 48]; 2]
+    y: [[f32; 48]; 2] = [[0.0; 48]; 2]
+    /// The cosine and the sine of how far each turns in a sample.
+    cos: [[f32; 48]; 2] = [[0.0; 48]; 2]
+    sin: [[f32; 48]; 2] = [[0.0; 48]; 2]
+    takes: [f32; 48] = [0.0; 48]
+    ratios: [f32; 48] = [0.0; 48]
+    material: f32 = -1.0
+    spot: f32 = 0.19
+    level: f32 = 1.0
+    was: [f32; 2] = [0.0; 2]
+    loud: f32 = 0.0
+    /// How far the mallet is through its strike, how fast it goes, and how hard on both sides.
+    mallet: f32 = 1.0
+    speed: f32 = 0.0
+    hits: [f32; 2] = [0.0; 2]
+}
+
+const BELL: [f32; 12] = [0.5, 1.0, 1.19, 1.5, 2.0, 2.51, 2.66, 3.01, 4.17, 5.43, 6.8, 8.21]
+const SKIN: [f32; 16] = [
+    1.0, 1.593, 2.136, 2.296, 2.653, 2.918, 3.156, 3.501, 3.6, 3.652, 4.06, 4.154, 4.23, 4.601, 4.61, 4.832,
+]
+
+/// How far above the note partial `k` of a material is, counted from 0.
+fn partial(material: u64, k: u64) -> f32 {
+    let n = k.to_f32()
+    if material == 0 { return 2.0 * n + 1.0 }
+    if material == 1 { return (n + 1.0) * (1.0 + 0.00012 * n * n).sqrt() }
+    if material == 2 { return ((2.0 * n + 3.0) / 3.0112) * ((2.0 * n + 3.0) / 3.0112) }
+    if material == 3 { return if k < BELL.len() { BELL[k] } else { 8.21 + 1.23 * (n - 11.0) + 0.2 * (n * 2.4).sin() } }
+    if k < SKIN.len() { SKIN[k] } else { 4.832 * ((n + 2.0) / 17.0).sqrt() }
+}
+
+fn Body.tune(mut own: Body, hz: f32, air: f32, rows: Rows, i: u64, rate: f32) {
+    let (material, damp) = (rows.material[i], rows.damp[i])
+    if own.material != material {
+        own.material = material
+        let under = std.num.min(material.to_u64(), 3)
+        for k in 0..PARTIALS {
+            own.ratios[k] = block.mix(partial(under, k).log2(), partial(under + 1, k).log2(), material - under.to_f32()).exp2()
+        }
+    }
+    let ring = rows.ring[i] * (261.63 / hz).sqrt()
+    // How long it is fed decides how loud it gets, so this keeps it as loud as the rest.
+    // Waves add up in step, and air does not.
+    let fed = rows.attack[i] + 0.1 * rows.decay[i] + rows.sustain[i]
+    let adds = 0.5 * rate / (1.0 / fed.max(0.004) + 6.9 / ring)
+    own.level = 1.6 / ((1.0 - air * air).max(0.0).sqrt() * adds + 1.5 * air * adds.sqrt())
+    let split = 0.0004 + 0.0012 * rows.analog[i]
+    for k in 0..PARTIALS {
+        let ratio = own.ratios[k]
+        let turn = hz * ratio / rate
+        let high = hz * ratio / 9000.0
+        let sooner = 1.0 + 4.0 * damp * damp * above(ratio - 1.0) + high * high
+        let x = 6.9 * sooner / (ring * rate)
+        let near = 1.0 / (1.0 + x + 0.5 * x * x)
+        // Each partial is split by its own amount, or all of them would beat at once.
+        let apart = split * (0.6 + 0.4 * block.sine(0.37 * k.to_f32()))
+        for side in 0..2 {
+            let turn = turn * (if side == 0 { 1.0 - apart } else { 1.0 + apart })
+            // Exact, as an error here is one more turn after turn: it would never die.
+            let (sin, cos) = (std.f32.TAU * turn).sin_cos()
+            own.cos[side][k] = near * cos
+            own.sin[side][k] = near * sin
+        }
+        let hearing = above(1.0 - above(turn - 0.3) * 8.0)
+        own.takes[k] = own.level * hearing * block.sine(0.5 * own.spot * (k + 1).to_f32())
+    }
+}
+
+/// A mallet stays on it for a moment: the softer, the longer, and the fewer partials it wakes.
+fn Body.strike(mut own: Body, sides: [f32; 2], hardness: f32, rate: f32) {
+    let samples = (rate / hardness).max(2.0)
+    // Equally loud, however many partials there are.
+    let all = 0.0f32
+    for k in 0..PARTIALS {
+        let over = own.sin[0][k].abs().asin() * samples / std.f32.TAU
+        let slow = 1.0 + over * over
+        let wakes = own.takes[k] / own.level / (slow * slow)
+        all += wakes * wakes
+    }
+    for side in 0..2 { own.hits[side] = 2.0 * sides[side] / (samples * own.level * all.sqrt().max(0.05)) }
+    own.mallet = 0.0
+    own.speed = 1.0 / samples
+}
+
+fn Body.sound(mut own: Body, mut waves: [[f32; 128]; 2], from: f32, to: f32) {
+    own.loud *= 0.9
+    let struck = [0.0f32; 32]
+    for i in 0..STEP {
+        let at = own.mallet + own.speed * (i.to_f32() + 0.5)
+        if at < 1.0 { struck[i] = 0.5 - 0.5 * block.sine(at + 0.25) }
+    }
+    own.mallet = (own.mallet + own.speed * STEP.to_f32()).min(1.0)
+    for side in 0..2 {
+        let (x, y) = (own.x[side], own.y[side])
+        let (cos, sin, takes) = (own.cos[side], own.sin[side], own.takes)
+        for i in 0..STEP {
+            let fast = waves[side][i * block.TIMES..(i + 1) * block.TIMES]
+            let hit = block.sum(fast) / block.TIMES.to_f32() + struck[i] * own.hits[side]
+            // The last bit keeps numbers from getting so small that they are slow.
+            for k in 0..PARTIALS {
+                let turned = x[k] * cos[k] - y[k] * sin[k] + hit * takes[k] + 1e-20
+                y[k] = x[k] * sin[k] + y[k] * cos[k]
+                x[k] = turned
+            }
+            let out = block.sum(y)
+            let body = block.mix(from, to, (i + 1).to_f32() / STEP.to_f32())
+            for n in 0..block.TIMES {
+                let ringing = block.mix(own.was[side], out, (n + 1).to_f32() / block.TIMES.to_f32())
+                let at = i * block.TIMES + n
+                waves[side][at] = block.mix(waves[side][at], ringing, body)
+            }
+            own.was[side] = out
+            own.loud = own.loud.max(out.abs())
+        }
+        own.x[side] = x
+        own.y[side] = y
+    }
+}

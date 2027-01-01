@@ -1,0 +1,170 @@
+/// A stereo sound in memory, and its WAV file.
+namespace sound
+
+pub struct Sound { pub rate: u32, pub sides: [Vec<f32>; 2] }
+
+pub fn Sound.silent(rate: u32, length: u64) -> Sound { Sound { rate, sides: [Vec.filled(length, 0.0), Vec.filled(length, 0.0)] } }
+
+pub fn Sound.len(own: Sound) -> u64 { own.sides[0].len() }
+
+pub fn Sound.seconds(own: Sound) -> f32 { own.len().to_f32() / own.rate.to_f32() }
+
+pub fn Sound.peak(own: Sound) -> f32 {
+    let most = 0.0f32
+    for side in own.sides { most = most.max(peak(side)) }
+    most
+}
+
+pub fn peak(samples: [f32]) -> f32 {
+    let peak = 0.0f32
+    for x in samples { peak = peak.max(x.abs()) }
+    peak
+}
+
+pub fn Sound.resize(mut own: Sound, length: u64) {
+    for side in mut own.sides {
+        side.truncate(length)
+        let more = Vec.filled(length - side.len(), 0.0f32)
+        side.append_copy(more)
+    }
+}
+
+/// The end of the last sample louder than `level`.
+pub fn Sound.end(own: Sound, level: f32) -> u64 {
+    let end = 0u64
+    for side in own.sides { for i in end..side.len() { if side[i].abs() > level { end = i + 1 } } }
+    end
+}
+
+/// Adds a sound from the frame `at`, making room for it.
+pub fn Sound.add(mut own: Sound, other: Sound, at: u64, gain: f32) {
+    own.resize(std.num.max(own.len(), at + other.len()))
+    for side in 0..2 { for i in 0..other.len() { own.sides[side][at + i] += other.sides[side][i] * gain } }
+}
+
+/// Goes on as another from the frame `at`. In between it stays where it was.
+pub fn Sound.follow(mut own: Sound, other: Sound, at: u64) {
+    if own.len() == 0 && other.len() > 0 { for side in 0..2 { own.sides[side].push(other.sides[side][0]) } }
+    own.hold(at)
+    for side in 0..2 { own.sides[side].append_copy(other.sides[side]) }
+}
+
+/// The same as `resize`, but it stays at its last value.
+pub fn Sound.hold(mut own: Sound, length: u64) {
+    for side in mut own.sides {
+        let last = if side.is_empty() { 0.0f32 } else { side[side.len() - 1] }
+        side.truncate(length)
+        let more = Vec.filled(length - side.len(), last)
+        side.append_copy(more)
+    }
+}
+
+/// The same sound with another number of samples per second.
+pub fn Sound.at_rate(move own: Sound, rate: u32) -> Sound {
+    if own.rate == rate { return own }
+    let (from, to) = (own.rate.to_f32(), rate.to_f32())
+    Sound { rate, sides: [block.resample(own.sides[0], from, to), block.resample(own.sides[1], from, to)] }
+}
+
+pub fn Sound.read(path: str) -> Sound needs { std.sys.Fs } fails { compile.Failed } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail compile.Failed { reason: "$e" } }
+    decode(bytes) catch { e => fail e.at(path) }
+}
+
+pub fn Sound.write(own: Sound, path: str) needs { std.sys.Fs } fails { compile.Failed } {
+    std.sys.Fs.write_atomic(path, own.encode()) catch { e => fail compile.Failed { reason: "$e" } }
+}
+
+const FRAME: u64 = 8
+
+/// A WAV file of 32-bit floats.
+fn Sound.encode(own: Sound) -> Vec<u8> {
+    let size = own.len() * FRAME
+    let file: Vec<u8> = Vec.with_capacity_u8(size + 58)
+    file.push_str("RIFF")
+    file.push_u32_le((size + 50).to_u32())
+    file.push_str("WAVEfmt ")
+    file.push_u32_le(18)
+    file.push_u16_le(FLOAT)
+    file.push_u16_le(2)
+    file.push_u32_le(own.rate)
+    file.push_u32_le(own.rate * FRAME.to_u32())
+    file.push_u16_le(FRAME.to_u16())
+    file.push_u16_le(32)
+    file.push_u16_le(0)
+    file.push_str("fact")
+    file.push_u32_le(4)
+    file.push_u32_le(own.len().to_u32())
+    file.push_str("data")
+    file.push_u32_le(size.to_u32())
+    for i in 0..own.len() { for side in own.sides { file.push_u32_le(side[i].to_bits()) } }
+    file
+}
+
+const PCM: u16 = 1
+const FLOAT: u16 = 3
+/// The real kind comes later in the header.
+const EXTENSIBLE: u16 = 0xFFFE
+
+/// What the samples of a WAV file are.
+@derive(Copy)
+struct Kind { kind: u16 = 0, channels: u64 = 0, rate: u32 = 0, bits: u64 = 0 }
+
+fn decode(file: [u8]) -> Sound fails { compile.Failed } {
+    if file.len < 12 || !tagged(file, 0, "RIFF") || !tagged(file, 8, "WAVE") { fail compile.Failed { reason: "it is not a WAV file" } }
+    let kind = Kind {}
+    let at = 12u64
+    while at + 8 <= file.len {
+        let body = at + 8
+        // Some programs that stream do not know the size of the last part.
+        let size = std.num.min(std.bytes.load_u32_le(file, at + 4).to_u64(), file.len - body)
+        if tagged(file, at, "fmt ") && size >= 16 {
+            kind = Kind {
+                kind: std.bytes.load_u16_le(file, body)
+                channels: std.bytes.load_u16_le(file, body + 2).to_u64()
+                rate: std.bytes.load_u32_le(file, body + 4)
+                bits: std.bytes.load_u16_le(file, body + 14).to_u64()
+            }
+            if kind.kind == EXTENSIBLE && size >= 26 { kind.kind = std.bytes.load_u16_le(file, body + 24) }
+        }
+        if tagged(file, at, "data") { return kind.samples(file[body..body + size])? }
+        at = body + size + size % 2
+    }
+    fail compile.Failed { reason: "it has no samples" }
+}
+
+fn tagged(file: [u8], at: u64, tag: str) -> bool { std.slice.eq(file[at..at + 4], std.bytes.of_str(tag)) }
+
+fn Kind.samples(own: Kind, data: [u8]) -> Sound fails { compile.Failed } {
+    if own.channels == 0 || own.channels > 2 { fail compile.Failed { reason: "it has ${own.channels} channels, not 1 or 2" } }
+    let known = if own.kind == FLOAT { own.bits == 32 } else { own.kind == PCM && own.bits % 8 == 0 && own.bits >= 8 && own.bits <= 32 }
+    if !known || own.rate == 0 { fail compile.Failed { reason: "its samples are of a kind that is not known: ${own.bits} bits" } }
+    Sound { rate: own.rate, sides: [own.side(data, 0), own.side(data, own.channels - 1)] }
+}
+
+fn Kind.side(own: Kind, data: [u8], side: u64) -> Vec<f32> {
+    let size = own.bits / 8
+    let frame = size * own.channels
+    Vec.from_fn(data.len / frame) { i => own.sample(data, i * frame + side * size) }
+}
+
+fn Kind.sample(own: Kind, data: [u8], at: u64) -> f32 {
+    if own.kind == FLOAT { return std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+    match own.bits {
+        8 => (data[at].to_i32() - 128).to_f32() / 128.0,
+        16 => std.bytes.load_i16_le(data, at).to_f32() / 32768.0,
+        24 => std.bytes.load_i24_le(data, at).to_f32() / 8388608.0,
+        _ => std.bytes.load_i32_le(data, at).to_f32() / 2147483648.0,
+    }
+}
+
+priv fn tone(rate: u32, hz: f64) -> Vec<f32> { Vec.from_fn(rate.to_u64() / 4) { i => (i.to_f64() * std.f64.TAU * hz / rate.to_f64()).sin().to_f32() } }
+
+test "another rate keeps the sound and adds none" {
+    let made = Sound { rate: 96000, sides: [tone(96000, 5000.0), tone(96000, 30000.0)] }.at_rate(44100)
+    let kept = tone(44100, 5000.0)
+    for i in 200..10200 {
+        assert (made.sides[0][i] - kept[i]).abs() < 1e-3
+        assert made.sides[1][i].abs() < 1e-3
+    }
+}

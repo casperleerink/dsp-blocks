@@ -1,3 +1,5 @@
-/target
+/build
+/src/embedded.blood
+/src/vendor
 /examples/out
 __pycache__

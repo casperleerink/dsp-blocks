@@ -39,11 +39,7 @@ def start(brief, model, method):
     tool = ""
     if method == "with":
         (folder / "tools").mkdir()
-        shutil.copy(REPO / "target/release/dsp", folder / "tools/dsp-bin")
-        # The toolchain that has the wasm target, as after the install steps in the README.
-        wrapper = folder / "tools/dsp"
-        wrapper.write_text('#!/bin/sh\nRUSTUP_TOOLCHAIN=1.98.1 exec "$(dirname "$0")/dsp-bin" "$@"\n')
-        wrapper.chmod(0o755)
+        shutil.copy(REPO / "build/dsp", folder / "tools/dsp")
         (folder / "tools/SKILL.md").write_text((REPO / "skill/SKILL.md").read_text() + (EXTRAS / "skill.md").read_text())
         shutil.copytree(EXTRAS / "blocks", folder / "blocks")
         for extra in (EXTRAS / "tools").iterdir():
@@ -108,7 +104,7 @@ def loudness(job):
     """LUFS, of the take in `live.wav` for a live sound."""
     folder = RESULTS / job
     wav = next(path for name in ("sound.wav", "live.wav") if (path := folder / name).exists())
-    text = subprocess.run([REPO / "target/release/dsp", "measure", wav], capture_output=True, text=True, check=True).stdout
+    text = subprocess.run([REPO / "build/dsp", "measure", wav], capture_output=True, text=True, check=True).stdout
     return float(re.search(r"loudness (-?[\d.]+)", text)[1])
 
 

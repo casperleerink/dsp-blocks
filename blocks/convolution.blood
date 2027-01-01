@@ -1,0 +1,333 @@
+namespace convolution
+
+/// Puts a sound in a real place or inside an object, by its impulse response.
+@repr(C) @derive(Copy, block.Rows)
+@block.Rows(samples: "The impulse response: what is heard there after one click")
+pub struct Rows {
+    pub dry: [[f32; 128]; 2]
+    /// From only the dry sound to only the place
+    @block.Rows(default: "0.3", min: "0", max: "1", unit: "ratio")
+    pub mix: [f32; 128]
+    /// Before the place answers, which keeps the dry sound clear
+    @block.Rows(default: "0", min: "0", max: "0.5", unit: "s")
+    pub predelay: [f32; 128]
+    /// How much the air moves: 0 is exact but still, like a photograph, 1 is always changing
+    @block.Rows(default: "0.6", min: "0", max: "1", unit: "ratio")
+    pub movement: f32
+}
+
+/// The start of the response is convolved per `FRAMES`, so that nothing is late, and the rest per
+/// `STEP`, which costs far less.
+const STEP: u64 = 2048
+const EARLY: u64 = 2 * STEP
+const PHASES: u64 = STEP / block.FRAMES
+/// The most seconds of a response that are heard.
+const LONGEST: f32 = 20.0
+const LONGEST_PREDELAY: f32 = 0.5
+/// Below this a part of a sound is nothing.
+const SILENT: f32 = 1e-9
+
+/// Which of the signals goes through which of the filters into which of the outputs.
+@derive(Copy)
+struct Route { signal: u64, filter: u64, out: u64, sign: f32 = 1.0 }
+
+/// The middle and the difference of the sound, each through a response for both ears.
+const EARS: [Route; 4] = [
+    Route { signal: 0, filter: 0, out: 0 },
+    Route { signal: 1, filter: 1, out: 0 },
+    Route { signal: 0, filter: 2, out: 1 },
+    Route { signal: 1, filter: 3, out: 1 },
+]
+
+/// The late response comes in four parts: left still, left moving, right still, right moving. The
+/// difference hears it with the ears swapped, so a sound from one side fills the whole place.
+const PARTS: [Route; 8] = [
+    Route { signal: 0, filter: 0, out: 0 },
+    Route { signal: 1, filter: 2, out: 0 },
+    Route { signal: 0, filter: 1, out: 1 },
+    Route { signal: 1, filter: 3, out: 1 },
+    Route { signal: 0, filter: 2, out: 2 },
+    Route { signal: 1, filter: 0, out: 2, sign: -1.0 },
+    Route { signal: 0, filter: 3, out: 3 },
+    Route { signal: 1, filter: 1, out: 3, sign: -1.0 },
+]
+
+pub struct Block {
+    rate: f32
+    /// Of the response.
+    length: u64 = 0
+    rest: block.Rest = block.Rest.new()
+    before: [block.Delay; 2]
+    early: Short
+    late: Long
+    moving: [block.Delay; 2]
+    drift: [f32; 2] = [0.0; 2]
+    time: f32 = 0.0
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block {
+        Block {
+            rate
+            before: [block.Delay.new(LONGEST_PREDELAY, rate), block.Delay.new(LONGEST_PREDELAY, rate)]
+            early: Short.new()
+            late: Long.new()
+            moving: [block.Delay.new(0.01, rate), block.Delay.new(0.01, rate)]
+        }
+    }
+
+    fn load(mut own: Block, move samples: block.Samples) {
+        let response = [Vec.new<f32>(), Vec.new<f32>()]
+        for side in 0..2 {
+            response[side] = block.resample(samples.side(0, side), samples.all[0].rate, own.rate)
+            response[side].truncate((LONGEST * own.rate).to_u64())
+            // With more samples per second there are more to add up, which is not to make it louder.
+            for x in mut response[side] { x *= samples.all[0].rate / own.rate }
+        }
+        own.length = response[0].len()
+        for part in 0..SHORTS { own.early.hear(ears(response, part * block.FRAMES, own.rate)) }
+        let share = Share { noise: block.Noise.new(7), rate: own.rate }
+        let start = EARLY
+        while start < own.length {
+            let parts = four_steps()
+            for i in 0..std.num.min(STEP, own.length - start) {
+                let share = share.next()
+                for side in 0..2 {
+                    parts[side * 2][i] = response[side][start + i] * (1.0 - share)
+                    parts[side * 2 + 1][i] = response[side][start + i] * share
+                }
+            }
+            own.late.hear(parts)
+            start += STEP
+        }
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        let sound = [[0.0f32; 128]; 2]
+        for i in 0..block.FRAMES {
+            let predelay = rows.predelay[i] * own.rate + 1.0
+            own.before[0].write((rows.dry[0][i] + rows.dry[1][i]) * 0.5)
+            own.before[1].write((rows.dry[0][i] - rows.dry[1][i]) * 0.5)
+            sound[0][i] = own.before[0].read(predelay)
+            sound[1][i] = own.before[1].read(predelay)
+        }
+        let wet = [[0.0f32; 128]; 2]
+        let tail = [[0.0f32; 128]; 4]
+        own.early.process(sound, mut wet)
+        own.late.process(sound, mut tail)
+
+        own.time += block.FRAMES.to_f32() / own.rate
+        for side in 0..2 {
+            // At most two cents out of tune, and only in the parts that move.
+            let (one, two) = if side == 0 { (0.11f32, 0.37f32) } else { (0.13f32, 0.29f32) }
+            let apart = 0.3 * side.to_f32()
+            let slow = (std.f32.TAU * (one * own.time + apart)).sin() + (std.f32.TAU * (two * own.time + apart)).sin()
+            let target = rows.movement * 0.0006 * own.rate * (1.0 + 0.5 * slow)
+            let step = (target - own.drift[side]) / block.FRAMES.to_f32()
+            for i in 0..block.FRAMES {
+                own.moving[side].write(tail[side * 2 + 1][i])
+                let moving = own.moving[side].read(1.0 + own.drift[side] + step * (i + 1).to_f32())
+                let place = wet[side][i] + tail[side * 2][i] + moving
+                output[side][i] = block.mix(rows.dry[side][i], place, rows.mix[i])
+            }
+            own.drift[side] = target
+        }
+        own.rest.sounds([rows.dry], own.length + STEP + (LONGEST_PREDELAY * own.rate).to_u64())
+    }
+}
+
+/// The start of the response for the middle and the difference of the sound, for both ears.
+/// There a sound from one side stays on that side, as its first echoes do.
+fn ears(response: [Vec<f32>; 2], start: u64, rate: f32) -> [[f32; 128]; 4] {
+    let ears = [[0.0f32; 128]; 4]
+    for i in 0..std.num.min(block.FRAMES, response[0].len().saturating_sub(start)) {
+        let seconds = (start + i).to_f32() / rate
+        let (sin, cos) = (((seconds - 0.02) / 0.06).clamp(0.0, 1.0) * std.f32.HALF_PI).sin_cos()
+        let (left, right) = (response[0][start + i], response[1][start + i])
+        ears[0][i] = left
+        ears[1][i] = left * cos + right * sin
+        ears[2][i] = right
+        ears[3][i] = -right * cos - left * sin
+    }
+    ears
+}
+
+/// How much of the late response moves. It goes up and down at uneven times, so that two parts of
+/// the same echo drift apart and no rhythm is heard.
+struct Share { noise: block.Noise, rate: f32, phase: f32 = 0.0, step: f32 = 0.0 }
+
+fn Share.next(mut own: Share) -> f32 {
+    if own.step == 0.0 || own.phase >= 1.0 {
+        own.phase = own.phase.fract()
+        own.step = 0.5 / ((0.1 + 0.05 * own.noise.next()) * own.rate)
+    }
+    let share = 0.5 - 0.5 * (std.f32.TAU * own.phase).cos()
+    own.phase += own.step
+    share
+}
+
+fn silent(samples: [f32]) -> bool { samples.all { x => x.abs() < SILENT } }
+
+/// The response up to `EARLY`, with no delay.
+struct Short {
+    fft: block.Fft
+    /// The spectra of each filter, and of the past of each signal.
+    filters: [Vec<block.Spectrum>; 4]
+    signals: [Vec<block.Spectrum>; 2]
+    last: [[f32; 128]; 2] = [[0.0; 128]; 2]
+    at: u64 = 0
+    /// How long all signals have been silent, after which there is nothing to do.
+    rest: u64
+    sum: block.Spectrum
+}
+
+const SHORTS: u64 = EARLY / block.FRAMES
+
+fn shorts() -> Vec<block.Spectrum> { Vec.from_fn(SHORTS) { _ => block.Spectrum.new(block.FRAMES + 1) } }
+
+fn Short.new() -> Short {
+    Short {
+        fft: block.Fft.new(block.FRAMES * 2)
+        filters: [[], [], [], []]
+        signals: [shorts(), shorts()]
+        rest: SHORTS + 2
+        sum: block.Spectrum.new(block.FRAMES + 1)
+    }
+}
+
+fn Short.hear(mut own: Short, next: [[f32; 128]; 4]) {
+    for n in 0..4 {
+        let spectrum = block.Spectrum.new(block.FRAMES + 1)
+        own.fft.forward(next[n], [], mut spectrum)
+        own.filters[n].push(spectrum)
+    }
+}
+
+fn Short.process(mut own: Short, signals: [[f32; 128]; 2], mut outs: [[f32; 128]; 2]) {
+    own.at = (own.at + 1) % SHORTS
+    own.rest = if signals.all({ signal => silent(signal) }) { own.rest + 1 } else { 0 }
+    if own.rest > SHORTS + 1 { return }
+    for n in 0..2 {
+        own.fft.forward(own.last[n], signals[n], mut own.signals[n][own.at])
+        own.last[n] = signals[n]
+    }
+    for out in 0..2 {
+        own.sum.clear()
+        for route in EARS {
+            if route.out != out { continue }
+            let filters = own.filters[route.filter].view_of()
+            for ago in 0..filters.len {
+                let signal = own.signals[route.signal][(own.at + SHORTS - ago) % SHORTS]
+                block.multiply_add(mut own.sum, signal, filters[ago], route.sign)
+            }
+        }
+        own.fft.inverse(own.sum, mut outs[out])
+    }
+}
+
+const BINS: u64 = STEP + 1
+/// A response that is as loud as the sound itself has bins of around 1.
+const INAUDIBLE: f32 = 1e-6
+
+/// The response after `EARLY`. What it makes in one step is heard in the next, so the work is
+/// spread over the whole step.
+struct Long {
+    fft: block.Fft
+    phase: u64 = 0
+    /// Two steps of each signal, of which the second is coming in.
+    signals: [Vec<f32>; 2]
+    /// The spectra of as many past steps of the signals, of which `now` is the last.
+    past: Vec<[Past; 2]> = []
+    now: u64 = 0
+    /// The spectra of each step of the response, up to the highest that can be heard: the highs of
+    /// most places die long before the lows.
+    response: Vec<Vec<block.Spectrum>> = []
+    sums: [block.Spectrum; 4]
+    made: [Vec<f32>; 4]
+    heard: [Vec<f32>; 4]
+}
+
+struct Past { sounds: bool = false, spectrum: block.Spectrum = block.Spectrum.new(BINS) }
+
+fn four_steps() -> [Vec<f32>; 4] {
+    [Vec.filled(STEP, 0.0), Vec.filled(STEP, 0.0), Vec.filled(STEP, 0.0), Vec.filled(STEP, 0.0)]
+}
+
+fn Long.new() -> Long {
+    Long {
+        fft: block.Fft.new(STEP * 2)
+        signals: [Vec.filled(STEP * 2, 0.0), Vec.filled(STEP * 2, 0.0)]
+        sums: [block.Spectrum.new(BINS), block.Spectrum.new(BINS), block.Spectrum.new(BINS), block.Spectrum.new(BINS)]
+        made: four_steps()
+        heard: four_steps()
+    }
+}
+
+fn Long.process(mut own: Long, signals: [[f32; 128]; 2], mut outs: [[f32; 128]; 4]) {
+    if own.response.is_empty() { return }
+    own.work()
+    let from = own.phase * block.FRAMES
+    let to = from + block.FRAMES
+    for n in 0..2 { let _ = std.slice.copy_from(mut own.signals[n][STEP + from..STEP + to], signals[n]) }
+    for n in 0..4 { for i in 0..block.FRAMES { outs[n][i] += own.heard[n][from + i] } }
+    own.phase += 1
+    if own.phase == PHASES {
+        own.phase = 0
+        std.mem.swap(mut own.made, mut own.heard)
+    }
+}
+
+/// In how many of the phases of a step the spectra are multiplied.
+const MULTIPLY: u64 = 11
+
+/// One phase of the work on the step that came in before this one.
+fn Long.work(mut own: Long) {
+    if own.phase == 0 {
+        own.now = (own.now + 1) % own.past.len()
+        for n in 0..2 {
+            own.past[own.now][n].sounds = !silent(own.signals[n])
+            if own.past[own.now][n].sounds { own.fft.forward(own.signals[n], [], mut own.past[own.now][n].spectrum) }
+            own.signals[n].copy_within(0, STEP, STEP)
+        }
+        for sum in mut own.sums { sum.clear() }
+    } else if own.phase <= MULTIPLY {
+        let ago = own.phase - 1
+        while ago < own.response.len() {
+            own.add(ago, (own.now + own.past.len() - ago) % own.past.len())
+            ago += MULTIPLY
+        }
+    } else if own.phase < 16 {
+        let out = own.phase - 12
+        own.fft.inverse(own.sums[out], mut own.made[out])
+    }
+}
+
+/// Adds one step of the response to one step of the past sound, for all four outputs at once.
+fn Long.add(mut own: Long, step: u64, past: u64) {
+    if own.response[step].is_empty() { return }
+    for route in PARTS {
+        if own.past[past][route.signal].sounds {
+            block.multiply_add(mut own.sums[route.out], own.past[past][route.signal].spectrum, own.response[step][route.filter], route.sign)
+        }
+    }
+}
+
+/// Keeps the next step of the response, or nothing if it cannot be heard.
+fn Long.hear(mut own: Long, parts: [Vec<f32>; 4]) {
+    let spectra: Vec<block.Spectrum> = []
+    let bins = 0u64
+    for part in parts {
+        let spectrum = block.Spectrum.new(BINS)
+        own.fft.forward(part, [], mut spectrum)
+        for bin in bins..BINS {
+            if spectrum.re[bin].abs().max(spectrum.im[bin].abs()) > INAUDIBLE { bins = bin + 1 }
+        }
+        spectra.push(spectrum)
+    }
+    if bins == 0 {
+        spectra.clear()
+    }
+    for spectrum in mut spectra { spectrum = block.Spectrum { re: spectrum.re.slice(0, bins), im: spectrum.im.slice(0, bins) } }
+    own.response.push(spectra)
+    own.past.push([Past {}, Past {}])
+}

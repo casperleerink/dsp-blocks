@@ -1,0 +1,5 @@
+Package {
+    name: "compile"
+    entry: "compile.embed.main"
+    caps: [.Fs, .Process, .Scheduler, .Stdio]
+}

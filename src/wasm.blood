@@ -1,0 +1,158 @@
+/// Runs WebAssembly with Wasmtime, through its C API.
+namespace wasm
+
+/// Where something of Wasmtime is, or 0 where a function can write that.
+@repr(C) @derive(Copy)
+struct Handle { at: u64 = 0 }
+
+@repr(C) @derive(Copy)
+struct Bytes { size: u64 = 0, at: u64 = 0 }
+
+@repr(C) @derive(Copy)
+struct Instance { store: u64 = 0, index: u64 = 0 }
+
+/// A function or a memory.
+@repr(C) @derive(Copy)
+pub struct Item { priv store: u64 = 0, priv a: u64 = 0, priv b: u64 = 0 }
+
+@repr(C) @derive(Copy)
+struct Export { kind: u8 = 0, item: Item = Item {} }
+
+const FUNCTION: u8 = 0
+const MEMORY: u8 = 3
+
+@repr(C) @derive(Copy)
+pub struct Value { kind: u8, bits: u64 = 0, unused: [u64; 2] = [0; 2] }
+
+const I32: u8 = 0
+const F32: u8 = 2
+
+pub fn Value.count(x: u32) -> Value { Value { kind: I32, bits: x.to_u64() } }
+
+pub fn Value.number(x: f32) -> Value { Value { kind: F32, bits: x.to_bits().to_u64() } }
+
+/// What fails gives where its error is, or 0.
+pub shareable extern service Wasmtime {
+    fn engine() -> u64 = "wasm_engine_new";
+    fn module(engine: u64, wasm: [u8], mut module: Handle) -> u64 = "wasmtime_module_new";
+    fn imports(module: u64, mut imports: Bytes) = "wasmtime_module_imports";
+    fn import_name(import: u64) -> u64 = "wasm_importtype_name";
+    fn store(engine: u64, data: u64, finalizer: u64) -> u64 = "wasmtime_store_new";
+    fn delete_store(store: u64) = "wasmtime_store_delete";
+    fn context(store: u64) -> u64 = "wasmtime_store_context";
+    fn instance(context: u64, module: u64, imports: u64, count: u64, mut instance: Instance, mut trap: Handle) -> u64 = "wasmtime_instance_new";
+    fn export(context: u64, instance: Instance, name: [u8], mut export: Export) -> bool = "wasmtime_instance_export_get";
+    fn call(context: u64, function: Item, inputs: [Value], mut outputs: [Value], mut trap: Handle) -> u64 = "wasmtime_func_call";
+    fn memory(context: u64, memory: Item) -> u64 = "wasmtime_memory_data";
+    fn memory_size(context: u64, memory: Item) -> u64 = "wasmtime_memory_data_size";
+    fn error_message(error: u64, mut message: Bytes) = "wasmtime_error_message";
+    fn trap_message(trap: u64, mut message: Bytes) = "wasm_trap_message";
+    fn text_length(text: u64, most: u64) -> u64 = "strnlen";
+    fn read_bytes(@ptr mut to: [u8], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn read(@ptr mut to: [f32], from: u64, bytes: u64) -> u64 = "memcpy";
+    fn write(to: u64, @ptr from: [f32], bytes: u64) -> u64 = "memcpy";
+    fn write_bytes(to: u64, @ptr from: [u8], bytes: u64) -> u64 = "memcpy";
+}
+
+fn bytes(at: u64, count: u64) -> Vec<u8> needs { Wasmtime } {
+    let bytes = Vec.zeroed_u8(count)
+    let _ = Wasmtime.read_bytes(mut bytes, at, count)
+    bytes
+}
+
+fn check(error: u64, trap: Handle) needs { Wasmtime } fails { compile.Failed } {
+    let message = Bytes {}
+    if error != 0 {
+        Wasmtime.error_message(error, mut message)
+    } else if trap.at != 0 {
+        Wasmtime.trap_message(trap.at, mut message)
+    } else {
+        return
+    }
+    fail compile.Failed { reason: std.text.from_utf8_lossy(bytes(message.at, message.size)) }
+}
+
+/// Compiled, and kept until the program ends.
+@derive(Copy)
+pub struct Module { priv engine: u64, priv at: u64 }
+
+pub fn Module.new(wasm: [u8]) -> Module needs { Wasmtime } fails { compile.Failed } {
+    let engine = Wasmtime.engine()
+    let module = Handle {}
+    check(Wasmtime.module(engine, wasm, mut module), Handle {})?
+    let imports = Bytes {}
+    Wasmtime.imports(module.at, mut imports)
+    if imports.size > 0 {
+        let name = bytes(Wasmtime.import_name(std.bytes.load_u64_le(bytes(imports.at, 8), 0)), 16)
+        let name = bytes(std.bytes.load_u64_le(name, 8), std.bytes.load_u64_le(name, 0))
+        fail compile.Failed { reason: "it asks for `${std.text.from_utf8_lossy(name)}`, but a block gets nothing from outside" }
+    }
+    Module { engine, at: module.at }
+}
+
+/// One running copy of a module, with its own memory.
+pub linear struct Running { priv store: u64, priv context: u64, priv instance: Instance, priv memory: Item }
+
+pub fn Module.start(module: Module) -> Running needs { Wasmtime } fails { compile.Failed } {
+    let store = Wasmtime.store(module.engine, 0, 0)
+    errdefer Wasmtime.delete_store(store)
+    let context = Wasmtime.context(store)
+    let (instance, trap) = (Instance {}, Handle {})
+    check(Wasmtime.instance(context, module.at, 0, 0, mut instance, mut trap), trap)?
+    let memory = Export {}
+    if !Wasmtime.export(context, instance, "memory", mut memory) || memory.kind != MEMORY {
+        fail compile.Failed { reason: "it does not export its `memory`" }
+    }
+    Running { store, context, instance, memory: memory.item }
+}
+
+pub fn Running.close(move own: Running) needs { Wasmtime } {
+    let Running { store, .. } = move own
+    Wasmtime.delete_store(store)
+}
+
+/// A function that a block can leave out.
+pub fn Running.optional(own: Running, name: str) -> Option<Item> needs { Wasmtime } fails { compile.Failed } {
+    if Wasmtime.export(own.context, own.instance, name, mut Export {}) { .Some(own.function(name)?) } else { .None }
+}
+
+pub fn Running.function(own: Running, name: str) -> Item needs { Wasmtime } fails { compile.Failed } {
+    let function = Export {}
+    if !Wasmtime.export(own.context, own.instance, name, mut function) || function.kind != FUNCTION {
+        fail compile.Failed { reason: "it does not export the function `$name`" }
+    }
+    function.item
+}
+
+/// Calls a function of the contract, all of which give an `i32`.
+pub fn Running.call(own: Running, function: Item, inputs: [Value]) -> u32 needs { Wasmtime } fails { compile.Failed } {
+    let trap = Handle {}
+    let output = [Value { kind: I32 }]
+    check(Wasmtime.call(own.context, function, inputs, mut output, mut trap), trap)?
+    if output[0].kind != I32 { fail compile.Failed { reason: "a function of the contract gives an i32" } }
+    output[0].bits.to_u32()
+}
+
+pub fn Running.memory_size(own: Running) -> u64 needs { Wasmtime } { Wasmtime.memory_size(own.context, own.memory) }
+
+/// The text that starts at a place and ends with a 0.
+pub fn Running.text(own: Running, at: u64) -> str needs { Wasmtime } fails { compile.Failed } {
+    let start = Wasmtime.memory(own.context, own.memory) + at
+    let most = own.memory_size().saturating_sub(at)
+    let length = if most > 0 { Wasmtime.text_length(start, most) } else { 0 }
+    if length == most { fail compile.Failed { reason: "its description has no end" } }
+    std.text.from_utf8_lossy(bytes(start, length))
+}
+
+/// Reads values, which must be within its memory.
+pub fn Running.read(own: Running, at: u64, mut values: [f32]) needs { Wasmtime } {
+    let _ = Wasmtime.read(mut values, Wasmtime.memory(own.context, own.memory) + at, values.len * 4)
+}
+
+pub fn Running.write(own: Running, at: u64, values: [f32]) needs { Wasmtime } {
+    let _ = Wasmtime.write(Wasmtime.memory(own.context, own.memory) + at, values, values.len * 4)
+}
+
+pub fn Running.write_bytes(own: Running, at: u64, bytes: [u8]) needs { Wasmtime } {
+    let _ = Wasmtime.write_bytes(Wasmtime.memory(own.context, own.memory) + at, bytes, bytes.len)
+}

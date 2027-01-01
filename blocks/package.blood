@@ -1,0 +1,5 @@
+Package {
+    name: "blocks"
+    caps: []
+    deps: [Dep { name: "block", allow_ffi: true }]
+}

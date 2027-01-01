@@ -1,0 +1,250 @@
+namespace drum
+
+/// Drums from a hand drum to a wall of war drums, and struck metal. Each note is a hit, no two
+/// alike. freq is the size: 35 a deep drop, 70 a big skin, 105 a mid one.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    /// How many hit together, spread over the stereo
+    @block.Rows(default: "12", min: "1", max: "16", unit: "count")
+    pub players: [f32; 128]
+    /// From the first player to the last
+    @block.Rows(default: "0.015", min: "0", max: "0.2", unit: "s")
+    pub loose: [f32; 128]
+    /// How long it rings. Short is a slap, and never sounds big
+    @block.Rows(default: "1.5", min: "0.03", max: "12", unit: "s")
+    pub ring: [f32; 128]
+    /// How far a hard hit starts sharp and falls: the punch
+    @block.Rows(default: "0.9", min: "0", max: "4", unit: "ratio")
+    pub bend: [f32; 128]
+    /// The rush of air a big skin throws
+    @block.Rows(default: "0.5", min: "0", max: "1", unit: "ratio")
+    pub air: [f32; 128]
+    /// The knock of the stick
+    @block.Rows(default: "0.5", min: "0", max: "1", unit: "ratio")
+    pub stick: [f32; 128]
+    /// From a skin to a plate: gongs, anvils, hulls. Give it a long ring and little bend
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub metal: [f32; 128]
+    pub voices: [block.Voice; 16]
+    @block.Rows(step: "1")
+    pub frames: u32
+}
+
+/// The modes of a round skin against its lowest, with air below it.
+const SKIN: [f32; 9] = [1.0, 1.51, 1.99, 2.24, 2.61, 2.92, 3.17, 3.61, 4.15]
+const PLATE: u64 = 34
+const PLAYERS: u64 = 16
+/// Hits of all players that ring at once. One more takes the place of the oldest.
+const HITS: u64 = 12 * PLAYERS
+/// Under this nothing can be heard.
+const QUIET: f32 = 4e-4
+
+pub struct Block {
+    rate: f32
+    struck: u32 = 0
+    players: Vec<Player>
+    /// The modes of the plate, against its lowest.
+    plate: [f32; 34]
+    onsets: [f32; 16] = [0.0; 16]
+    hits: Vec<Hit>
+}
+
+/// Everyone has a drum and a hand of their own, and keeps them.
+@derive(Copy)
+struct Player { size: f32, late: f32 }
+
+/// One player's part in one hit.
+struct Hit {
+    /// Samples until it sounds, then since.
+    wait: u64
+    age: u64 = 0
+    force: f32
+    noise: block.Noise
+    gains: [f32; 2]
+    bend: f32
+    modes: Vec<Mode>
+    air: [block.Filter; 2] = [block.Filter.new(); 2]
+    air_tuning: block.Tuning
+    air_level: f32
+    air_fall: f32
+    stick: block.Filter = block.Filter.new()
+    stick_tuning: block.Tuning
+    stick_level: f32
+}
+
+@derive(Copy)
+struct Mode {
+    step: f32
+    phase: f32
+    level: f32
+    /// What is left of it after 128 samples.
+    fall: f32
+    /// How far a plate has woken it, and how much of the rest wakes in those.
+    awake: f32
+    wakes: f32
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block {
+        let noise = block.Noise.new(17)
+        let players: Vec<Player> = []
+        for _ in 0..PLAYERS {
+            let size = 1.0 + 0.05 * noise.next()
+            players.push(Player { size, late: 0.5 + 0.5 * noise.next() })
+        }
+        let plate = [0.0f32; 34]
+        for i in 0..PLATE {
+            let n = i.to_f32()
+            plate[i] = (1.0 + 0.42 * n + 0.012 * n * n) * (1.0 + 0.16 * noise.next())
+        }
+        Block { rate, players, plate, hits: Vec.with_capacity(HITS) }
+    }
+
+    fn reset(mut own: Block) -> bool {
+        own.struck = 0
+        own.onsets = [0.0; 16]
+        own.hits.clear()
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        let frames = rows.frames.to_u64()
+        for i in 0..frames {
+            for index in 0..16 {
+                let onset = rows.voices[index].onset[i]
+                if onset != own.onsets[index] { own.strike(rows, index, i) }
+                own.onsets[index] = onset
+            }
+        }
+        output = [[0.0; 128]; 2]
+        for hit in mut own.hits { hit.play(mut output, frames, own.rate) }
+        own.hits.retain { hit => hit.age == 0 || !hit.modes.is_empty() }
+        !own.hits.is_empty()
+    }
+}
+
+fn Block.strike(mut own: Block, rows: Rows, index: u64, i: u64) {
+    let (freq, velocity) = (rows.voices[index].freq[i], rows.voices[index].velocity[i])
+    let players = std.num.clamp(rows.players[i].round().to_u64(), 1, PLAYERS)
+    let count = players.to_f32()
+    if own.hits.len() + players > HITS { own.hits.drop_front(own.hits.len() + players - HITS) }
+    let (metal, ring) = (rows.metal[i], rows.ring[i])
+    for index in 0..players {
+        let player = own.players[index]
+        // A chance of its own, so moving one hit changes no other.
+        own.struck += 1
+        let noise = block.Noise.new(own.struck + 100)
+        let force = (velocity * (1.0 + 0.1 * noise.next())).clamp(0.0, 1.1)
+        // Mostly the habit of the player, and a little chance.
+        let late = rows.loose[i] * (0.7 * player.late + 0.15 * (1.0 + noise.next()))
+        let place = 0.8 * ((2 * index + 1).to_f32() / count - 1.0)
+        let level = 0.4 * force.pow(1.2) / count.sqrt()
+        let modes = own.modes(freq * player.size, force, metal, ring, mut noise)
+        let air_hz = freq * block.mix(4.0, 33.0, metal)
+        let air_seconds = block.mix((11.0 / freq).min(0.3), 0.9, metal)
+        own.hits.push(Hit {
+            wait: i + (late * own.rate).to_u64()
+            force
+            noise
+            gains: [(1.0 - place).sqrt() * level, (1.0 + place).sqrt() * level]
+            bend: rows.bend[i]
+            modes
+            air_tuning: block.Tuning.new(air_hz.min(9000.0), 0.0, own.rate)
+            air_level: 14.0 * rows.air[i].max(1e-3) * force * (1.0 - 0.5 * metal)
+            air_fall: (-1.0 / (air_seconds * own.rate)).exp()
+            stick_tuning: block.Tuning.new(2300.0, 0.0, own.rate)
+            stick_level: 14.0 * rows.stick[i] * force * force
+        })
+    }
+}
+
+/// What rings after a hit that is this hard.
+fn Block.modes(own: Block, lowest: f32, force: f32, metal: f32, ring: f32, mut noise: block.Noise) -> Vec<Mode> {
+    let seconds = block.FRAMES.to_f32() / own.rate
+    let modes: Vec<Mode> = Vec.with_capacity(2 * PLATE)
+    for number in 0..PLATE {
+        let n = number.to_f32()
+        let on_skin = number < SKIN.len()
+        // A hard hit wakes the high modes.
+        let skin = if on_skin { (-n * (0.8 - 0.42 * force)).exp() } else { 0.0 }
+        let plate = 0.35 * (-n * (0.16 - 0.09 * force)).exp()
+        let ratio = if on_skin { block.mix(SKIN[number], own.plate[number], metal) } else { own.plate[number] }
+        let falls = ring * 0.45 / (1.0 + block.mix(0.4, 0.07, metal) * n)
+        let level = 0.5 * block.mix(skin, plate, metal)
+        let wakes = 1.0 - (-seconds / (metal * (0.004 + 0.004 * n)).max(1e-6)).exp()
+        // Two heads, or two sides of a plate, never quite agree, so every mode beats.
+        for side in [-1.0f32, 1.0] {
+            let hz = lowest * ratio * (1.0 + side * (0.004 + 0.004 * noise.next().abs()))
+            let phase = if number == 0 { 0.0 } else { 0.5 + 0.5 * noise.next() }
+            if hz < 0.45 * own.rate && level > QUIET {
+                let awake = if wakes > 0.999 { 1.0 } else { 0.0 }
+                modes.push(Mode { step: hz / own.rate, phase, level, fall: (-seconds / falls).exp(), awake, wakes })
+            }
+        }
+    }
+    modes
+}
+
+/// Close to `tanh`, and without a branch.
+@inline(always)
+fn bend_over(x: f32) -> f32 {
+    let x = x.max(-3.0).min(3.0)
+    x * (27.0 + x * x) / (27.0 + 9.0 * x * x)
+}
+
+fn Hit.play(mut own: Hit, mut output: [[f32; 128]; 2], frames: u64, rate: f32) {
+    if own.wait >= frames {
+        own.wait -= frames
+        return
+    }
+    let first = own.wait
+    own.wait = 0
+    let count = frames - first
+    let since = own.age.to_f32()
+
+    // How far the lowest mode has turned, sharp at first and then falling to its pitch.
+    let turned = [0.0f32; 128]
+    if since / rate < 1.5 {
+        let bend = own.bend * own.force
+        let now = 0.0f32
+        for i in 0..frames {
+            let t = (since + i.to_f32()) / rate
+            now += 1.0 + bend * ((-t / 0.03).exp() + 0.12 * (-t / 0.22).exp())
+            turned[i] = now
+        }
+    } else {
+        for i in 0..frames { turned[i] = (i + 1).to_f32() }
+    }
+    let part = count.to_f32() / block.FRAMES.to_f32()
+    let sound = [0.0f32; 128]
+    for mode in mut own.modes {
+        let from = mode.level * mode.awake
+        mode.level *= if count == block.FRAMES { mode.fall } else { mode.fall.pow(part) }
+        mode.awake += (1.0 - mode.awake) * mode.wakes * part
+        let step = (mode.level * mode.awake - from) / count.to_f32()
+        let (phase, turn) = (mode.phase, mode.step)
+        for i in 0..frames { sound[i] += (from + step * i.to_f32()) * block.sine(phase + turn * turned[i]) }
+        mode.phase = (phase + turn * turned[count - 1]).fract()
+    }
+    own.modes.retain { mode => mode.level > QUIET }
+    if own.age == 0 || own.air_level > QUIET {
+        for i in 0..count {
+            let t = (since + i.to_f32()) / rate
+            let white = own.noise.next()
+            let low = own.air[0].next(white, own.air_tuning).band
+            let air = own.air[1].next(low, own.air_tuning).band
+            let stick = own.stick.next(white * (-t / 0.004).exp(), own.stick_tuning).band
+            sound[i] = sound[i] * (1.0 - (-t / 0.0015).exp())
+                + air * own.air_level * (1.0 - (-t / 0.003).exp())
+                + stick * own.stick_level
+            own.air_level *= own.air_fall
+        }
+    }
+    // Hard hits are past what a skin does cleanly, so they are also heard on small speakers.
+    let push = 1.8 * own.force
+    for x in mut sound { x = bend_over(push * x) }
+    for side in 0..2 {
+        for i in 0..count { output[side][first + i] += sound[i] * own.gains[side] }
+    }
+    own.age += count
+}

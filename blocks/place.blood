@@ -1,0 +1,415 @@
+namespace place
+
+/// Makes the impulse response of a place or a hollow object of any size, for `convolution`. It
+/// answers once, from its first sample.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    /// Inside: 45 x 20 x 18 is a great concert hall, 1.2 x 0.6 x 0.6 an oil drum
+    @block.Rows(default: "45", min: "0.02", max: "500", unit: "m")
+    pub length: f32
+    /// Inside
+    @block.Rows(default: "20", min: "0.02", max: "500", unit: "m")
+    pub width: f32
+    /// Inside
+    @block.Rows(default: "18", min: "0.02", max: "500", unit: "m")
+    pub height: f32
+    /// From the sound to the listener: far is washed out, near is clear
+    @block.Rows(default: "15", min: "0.01", max: "500", unit: "m")
+    pub distance: f32
+    /// How long the middle rings, to 60 dB down: a hall 2, a cathedral 8, a living room 0.4
+    @block.Rows(default: "2.2", min: "0.05", max: "30", unit: "s")
+    pub decay: f32
+    /// How long 125 Hz rings against the middle: 1.2 is a warm hall, 0.6 thin walls
+    @block.Rows(default: "1.2", min: "0.2", max: "3", unit: "ratio")
+    pub bass: f32
+    /// How long 4 kHz rings against the middle: metal and glass 1, wood 0.7, curtains 0.3. Far away
+    /// the air takes more
+    @block.Rows(default: "0.7", min: "0.05", max: "1.2", unit: "ratio")
+    pub treble: f32
+    /// How deep the walls are carved: 0 bare with hard echoes, 0.3 a decorated hall, 2 a cave
+    @block.Rows(default: "0.3", min: "0", max: "3", unit: "m")
+    pub rough: f32
+    @block.Rows(step: "1")
+    pub frames: u32
+}
+
+/// The speed of sound, in m/s.
+const SPEED: f32 = 343.0
+/// From one ear to the other, in m, as two microphones are placed.
+const EARS: f32 = 0.2
+const SIDES: [f32; 2] = [1.0, -1.0]
+/// How high both stand, in m. The echo of the floor under them gives a sound its body.
+const STAND: f32 = 1.5
+/// The octaves from 63 Hz to 16 kHz.
+const BANDS: u64 = 9
+const SPLITS: u64 = 8
+const LOWEST: f32 = 62.5
+/// How many seconds the air alone lets each octave ring, by ISO 9613 at 20 degrees.
+const AIR: [f32; 9] = [1e9, 1e9, 1e9, 1e9, 1e9, 19.0, 7.6, 2.3, 0.7]
+/// How loud each octave is, in dB. Every place is darker than its sound, its first sound as well as
+/// its echoes. The middle of 120 recorded places.
+const DARK: [f32; 9] = [-2.0, 2.0, 2.0, 0.0, 0.0, -3.5, -4.5, -5.5, -12.0]
+/// What each octave counts for how loud music in the place is.
+const WEIGHTS: [f32; 9] = [0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.1]
+/// How many echoes are placed one by one. After that they are too close together to tell apart.
+const ECHOES: f32 = 12000.0
+/// How many tones a small place rings with, at most.
+const TONES: f32 = 2000.0
+
+pub struct Block {
+    rate: f32
+    /// None before the first samples.
+    answers: Vec<Answer> = []
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block { Block { rate } }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        if own.answers.is_empty() { own.answers.push(Answer.new(rows, own.rate)) }
+        for i in 0..rows.frames {
+            let sound = own.answers[0].next(own.rate)
+            output[0][i] = sound[0]
+            output[1][i] = sound[1]
+        }
+        own.answers[0].age < own.answers[0].end
+    }
+}
+
+/// An echo or the sound itself, as it arrives.
+@derive(Copy)
+struct Arrival {
+    /// Where it comes from, from the listener, who looks along x with the left ear at +y.
+    from: [f32; 3]
+    distance: f32
+}
+
+fn Arrival.new(from: [f32; 3]) -> Arrival {
+    Arrival { from, distance: (from[0] * from[0] + from[1] * from[1] + from[2] * from[2]).sqrt().max(1e-3) }
+}
+
+/// How far it travels to an ear, and how loud it is there: each looks 55 degrees outwards.
+fn Arrival.at(own: Arrival, ear: u64) -> (f32, f32) {
+    let across = SIDES[ear] * own.from[1] / own.distance
+    let facing = own.from[0] / own.distance * 0.574 + across * 0.819
+    (own.distance - across * EARS / 2.0, 0.5 + 0.5 * facing)
+}
+
+/// The inside of a place, and where the sound and the listener are in it.
+@derive(Copy)
+struct Inside { size: [f32; 3], volume: f32, source: [f32; 3], listener: [f32; 3] }
+
+fn Inside.new(size: [f32; 3], distance: f32) -> Inside {
+    // Off the middle, where few tones have a knot, and not along a wall.
+    let distance = distance.min(size[0].hypot(size[1]) * 0.7)
+    let along = (distance / size[0]).min(0.8) * size[0]
+    let across = ((distance * distance - along * along).max(0.0).sqrt() + distance * 0.02).min(size[1] * 0.8)
+    let listener = [(size[0] - along) * 0.47, (size[1] - across) * 0.46, (size[2] * 0.37).min(STAND)]
+    Inside {
+        size
+        volume: size[0] * size[1] * size[2]
+        source: [listener[0] + along, listener[1] + across, (size[2] * 0.41).min(STAND * 1.1)]
+        listener
+    }
+}
+
+/// The sound as it arrives from one of the rooms that the walls mirror.
+fn Inside.arrival(own: Inside, order: [i64; 3]) -> Arrival {
+    let from = [0.0f32; 3]
+    for axis in 0..3 {
+        // Every other mirror room is the other way around.
+        let place = if order[axis] % 2 == 0 { own.source[axis] } else { own.size[axis] - own.source[axis] }
+        from[axis] = order[axis].to_f32() * own.size[axis] + place - own.listener[axis]
+    }
+    Arrival.new(from)
+}
+
+struct Answer {
+    /// How many samples ago the sound was made. The answer starts when it arrives.
+    age: u64
+    start: u64
+    /// How much stands around in it.
+    things: f32
+    end: u64
+    loudness: f32
+    /// The sound itself and what comes back from one wall, which are heard one by one, and the rest.
+    first: [Vec<f32>; 2]
+    body: [Body; 2] = [Body {}; 2]
+    echoes: [Vec<f32>; 2]
+    /// Where the echoes that were placed end, and how loud those after it are.
+    dense: u64
+    level: f32
+    /// How much of the echoes stays whole after each sample. The rest comes from everywhere.
+    whole: f32
+    coming: [Vec<f32>; 2]
+    noise: block.Noise
+    splits: [Bank; 2]
+    /// How much of each octave is left after each sample, and now.
+    fades: [f32; 9]
+    left: [f32; 9]
+    cut: block.Tuning
+    cuts: [[block.Filter; 2]; 2] = [[block.Filter.new(); 2]; 2]
+    tones: Tones
+}
+
+fn silence(length: u64) -> [Vec<f32>; 2] { [Vec.filled(length, 0.0), Vec.filled(length, 0.0)] }
+
+/// How many samples sound takes to travel.
+fn samples(distance: f32, rate: f32) -> u64 { (distance.max(0.0) / SPEED * rate).to_u64() }
+
+fn Answer.new(rows: Rows, rate: f32) -> Answer {
+    let inside = Inside.new([rows.length, rows.width, rows.height], rows.distance)
+    let (size, volume) = (inside.size, inside.volume)
+    let rings = [0.0f32; 9]
+    for band in 0..BANDS {
+        let octaves = band.to_f32() - 3.5
+        let ratio = if octaves < 0.0 {
+            rows.bass.pow((-octaves - 0.5).min(2.0) / 2.0)
+        } else {
+            rows.treble.pow((octaves - 0.5) / 2.0)
+        }
+        rings[band] = 1.0 / (1.0 / (rows.decay * ratio) + 1.0 / AIR[band])
+    }
+
+    let noise = block.Noise.new(3)
+    // How much of an echo is still whole after a wall.
+    let straight = 0.3 / (rows.rough + 0.3)
+    let walls = 2.0 * (size[0] * size[1] + size[1] * size[2] + size[2] * size[0])
+    let bounces = SPEED / rate * walls / (4.0 * volume)
+    // In a long pipe they come from a disc, not from a ball.
+    let disc = (ECHOES / std.f32.PI * volume / size[0].max(size[1]).max(size[2])).sqrt()
+    let ball = (ECHOES * 3.0 * volume / (4.0 * std.f32.PI)).cbrt()
+    let near = ball.min(disc).min(SPEED * 20.0)
+    let first = silence(samples(near + EARS, rate) + 2)
+    let echoes = silence(samples(near + EARS, rate) + 2)
+    let most = [0i64; 3]
+    for axis in 0..3 { most[axis] = (near / size[axis]).to_i64() + 1 }
+    for x in -most[0]..=most[0] {
+        for y in -most[1]..=most[1] {
+            for z in -most[2]..=most[2] {
+                let echo = inside.arrival([x, y, z])
+                if echo.distance > near { continue }
+                let bounces = x.abs() + y.abs() + z.abs()
+                // No wall is quite straight, or all echoes would come in step.
+                let late = noise.next().abs() * 0.03 * bounces.to_f32().sqrt()
+                let whole = straight.pow(bounces.to_f32()).sqrt() / echo.distance
+                for ear in 0..2 {
+                    let (distance, toward) = echo.at(ear)
+                    let at = samples(distance + late, rate)
+                    if at >= first[ear].len() { continue }
+                    if bounces < 2 { first[ear][at] += whole * toward } else { echoes[ear][at] += whole * toward }
+                }
+            }
+        }
+    }
+
+    let distance = inside.arrival([0, 0, 0]).distance
+    let start = samples(distance - EARS / 2.0, rate)
+    let power = 4.0 * std.f32.PI * SPEED / volume
+    let (energy, weight, longest) = (0.0f32, 0.0f32, 0.0f32)
+    let (fades, left) = ([0.0f32; 9], [0.0f32; 9])
+    for band in 0..BANDS {
+        let since = (-13.8 * start.to_f32() / rate / rings[band]).exp()
+        let dark = block.gain(DARK[band])
+        energy += WEIGHTS[band] * (0.62 / (distance * distance) + power / 3.0 * rings[band] / 13.8 * since) * dark * dark
+        weight += WEIGHTS[band]
+        longest = longest.max(rings[band])
+        fades[band] = (-6.91 / (rings[band] * rate)).exp()
+        left[band] = since.sqrt() * dark
+    }
+    let tones = Tones.new(inside, rings, rate)
+    Answer {
+        age: start
+        start
+        things: 1.0 - straight
+        end: start + (longest * 2.0 * rate).to_u64()
+        loudness: 1.0 / (energy / weight).sqrt()
+        first
+        echoes
+        dense: samples(near, rate)
+        level: (power / rate).sqrt()
+        whole: straight.pow(bounces)
+        coming: silence(samples(EARS, rate) + 2)
+        noise
+        splits: [Bank.new(rate); 2]
+        fades
+        left
+        cut: block.Tuning.new(tones.top.max(20.0), 0.0, rate)
+        tones
+    }
+}
+
+fn Answer.next(mut own: Answer, rate: f32) -> [f32; 2] {
+    if own.age >= own.end { return [0.0; 2] }
+    let reach = own.coming[0].len()
+    let apart = if own.age < own.dense { own.whole.pow(own.age.to_f32()) } else { 0.0 }
+    let height = own.noise.next()
+    let (sin, cos) = (own.noise.next() * std.f32.PI).sin_cos()
+    let flat = (1.0 - height * height).sqrt()
+    let echo = Arrival.new([cos * flat, sin * flat, height])
+    // Three times a flat noise is close to the bell curve of many echoes at once.
+    let bell = own.noise.next() + own.noise.next() + own.noise.next()
+    // Chairs, stands and people near by scatter it at once.
+    let near = own.things * (-(own.age - own.start).to_f32() / (0.02 * rate)).exp()
+    let level = own.level * (1.0 - apart + near).sqrt() * bell
+    for ear in 0..2 {
+        let (distance, toward) = echo.at(ear)
+        let after = (distance - 1.0 + EARS / 2.0) / SPEED * rate
+        own.coming[ear][(own.age + after.to_u64()) % reach] += level * toward
+    }
+    let tones = own.tones.next()
+    let sound = [0.0f32; 2]
+    for ear in 0..2 {
+        let coming = std.mem.replace(mut own.coming[ear][own.age % reach], 0.0)
+        let placed = own.age < own.echoes[ear].len()
+        let bands = own.splits[ear].next((if placed { own.echoes[ear][own.age] } else { 0.0 }) + coming)
+        let x = 0.0f32
+        for band in 0..BANDS { x += bands[band] * own.left[band] }
+        x += own.body[ear].next((if placed { own.first[ear][own.age] } else { 0.0 }) * own.left[4], rate)
+        for filter in mut own.cuts[ear] { x = filter.next(x, own.cut).high }
+        sound[ear] = (x + tones[ear]) * own.loudness
+    }
+    for band in 0..BANDS { own.left[band] *= own.fades[band] }
+    own.age += 1
+    sound
+}
+
+/// As dark as `DARK`, but with nothing late: `Bank` holds the lows back for some milliseconds, which
+/// takes a hit apart.
+@derive(Copy)
+struct Body { low: f32 = 0.0, middle: f32 = 0.0, high: f32 = 0.0 }
+
+fn Body.next(mut own: Body, x: f32, rate: f32) -> f32 {
+    own.low += (x - own.low) * block.glide_hz(250.0, rate)
+    own.middle += (x - own.middle) * block.glide_hz(1800.0, rate)
+    let x = 0.26 * own.low + 0.42 * own.middle + 0.58 * x
+    own.high += (x - own.high) * block.glide_hz(13000.0, rate)
+    own.high
+}
+
+/// Splits a sound into octaves that add up to it.
+@derive(Copy)
+struct Bank {
+    tunings: [block.Tuning; 8]
+    splits: [[block.Filter; 3]; 8] = [[block.Filter.new(); 3]; 8]
+    /// Turns the octaves below a split the same way as the split does.
+    turns: [[block.Filter; 9]; 8] = [[block.Filter.new(); 9]; 8]
+}
+
+fn Bank.new(rate: f32) -> Bank {
+    let tunings = [block.Tuning.new(LOWEST, 0.0, rate); 8]
+    for split in 0..SPLITS { tunings[split] = block.Tuning.new(LOWEST * (split.to_f32() + 0.5).exp2(), 0.0, rate) }
+    Bank { tunings }
+}
+
+fn Bank.next(mut own: Bank, x: f32) -> [f32; 9] {
+    let bands = [0.0f32; 9]
+    let rest = x
+    for split in 0..SPLITS {
+        let tuning = own.tunings[split]
+        for band in 0..split {
+            let turned = own.turns[split][band].next(bands[band], tuning)
+            bands[band] = turned.low - std.f32.sqrt(2.0) * turned.band + turned.high
+        }
+        let both = own.splits[split][0].next(rest, tuning)
+        bands[split] = own.splits[split][1].next(both.low, tuning).low
+        rest = own.splits[split][2].next(both.high, tuning).high
+    }
+    bands[BANDS - 1] = rest
+    bands
+}
+
+/// The tones a place rings with. In a small one they are far apart, up to `top`, and heard as its
+/// pitch; in a hall that is below hearing.
+struct Tones { top: f32, fours: Vec<Tone> = [] }
+
+/// Four of the tones: where they are in their turn, how far they turn and fade in a sample, and how
+/// loud they are at each ear.
+@derive(Copy)
+struct Tone {
+    re: simd<f32, 4>
+    im: simd<f32, 4> = block.fours(0.0)
+    cos: simd<f32, 4>
+    sin: simd<f32, 4>
+    gains: [simd<f32, 4>; 2]
+}
+
+fn Tones.new(inside: Inside, rings: [f32; 9], rate: f32) -> Tones {
+    let (size, volume) = (inside.size, inside.volume)
+    // Above this, of Schroeder, they are so close together that they make no pitch.
+    let apart = 2000.0 * (rings[3] / volume).sqrt()
+    let few = SPEED * (TONES * 3.0 / (4.0 * std.f32.PI * volume)).cbrt() / 1.4
+    let tones = Tones { top: apart.min(few).min(rate * 0.3) }
+    let highest = tones.top * 1.4
+    if highest < 20.0 { return tones }
+    let ears = [inside.listener; 2]
+    for ear in 0..2 { ears[ear][1] += SIDES[ear] * (EARS / 2.0).min(size[1] * 0.2) }
+    let most = [0u64; 3]
+    for axis in 0..3 { most[axis] = (highest * 2.0 * size[axis] / SPEED).to_u64() }
+    // Of each four: the cosine and sine of its turn, and the gain at each ear.
+    let rows = [[0.0f32; 4]; 4]
+    let count = 0u64
+    for x in 0..=most[0] {
+        for y in 0..=most[1] {
+            for z in 0..=most[2] {
+                let order = [x, y, z]
+                let (square, doubled) = (0.0f32, 1.0f32)
+                for axis in 0..3 {
+                    let hz = order[axis].to_f32() * SPEED / 2.0 / size[axis]
+                    square += hz * hz
+                    if order[axis] > 0 { doubled *= 2.0 }
+                }
+                let hz = square.sqrt()
+                if hz < 15.0 || hz >= highest { continue }
+                // Halfway at `top`, where the echoes take over.
+                let over = ((hz / tones.top - 0.7) / 0.7).clamp(0.0, 1.0)
+                let level = 4.0 * std.f32.PI * SPEED * SPEED / (volume * rate) * doubled * shape(order, inside.source, size)
+                    / (std.f32.TAU * hz) * 0.58 * (0.5 + 0.5 * (over * std.f32.PI).cos())
+                let octave = (hz / LOWEST).log2().clamp(0.0, BANDS.to_f32() - 1.001)
+                let band = octave.to_u64()
+                let ring = block.mix(rings[band], rings[band + 1], octave.fract())
+                let level = level * block.gain(block.mix(DARK[band], DARK[band + 1], octave.fract()))
+                let (sin, cos) = (std.f32.TAU * hz / rate).sin_cos()
+                let fade = (-6.91 / (ring * rate)).exp()
+                rows[0][count % 4] = cos * fade
+                rows[1][count % 4] = sin * fade
+                for ear in 0..2 { rows[2 + ear][count % 4] = level * shape(order, ears[ear], size) }
+                count += 1
+                if count % 4 == 0 {
+                    tones.add(rows)
+                    rows = [[0.0; 4]; 4]
+                }
+            }
+        }
+    }
+    tones.add(rows)
+    tones
+}
+
+/// How strongly a tone sounds at a place.
+fn shape(order: [u64; 3], at: [f32; 3], size: [f32; 3]) -> f32 {
+    let product = 1.0f32
+    for axis in 0..3 { product *= (order[axis].to_f32() * std.f32.PI * at[axis] / size[axis]).cos() }
+    product
+}
+
+fn Tones.add(mut own: Tones, rows: [[f32; 4]; 4]) {
+    own.fours.push(Tone {
+        re: block.fours(1.0)
+        cos: std.simd.f32x4.from_array(rows[0])
+        sin: std.simd.f32x4.from_array(rows[1])
+        gains: [std.simd.f32x4.from_array(rows[2]), std.simd.f32x4.from_array(rows[3])]
+    })
+}
+
+fn Tones.next(mut own: Tones) -> [f32; 2] {
+    let (left, right) = (block.fours(0.0), block.fours(0.0))
+    for tone in mut own.fours {
+        left = left + tone.im * tone.gains[0]
+        right = right + tone.im * tone.gains[1]
+        let re = tone.re * tone.cos - tone.im * tone.sin
+        tone.im = tone.re * tone.sin + tone.im * tone.cos
+        tone.re = re
+    }
+    [left.reduce_add(), right.reduce_add()]
+}

@@ -1,0 +1,337 @@
+namespace block
+
+/// What a block reads: first the sounds that go in, then its settings, then its voices. The doc
+/// comments are what the block says of itself.
+///
+/// A block that can make fewer samples at a time, for a host that has to be quick, ends with how many
+/// to make. That is always a multiple of `step`:
+///
+///     @block.Rows(step: "1")
+///     pub frames: u32
+@deriver(block.derive_rows, attrs: block.RowAttrs)
+pub trait Rows {
+    /// Its lines of the contract.
+    fn describe() -> str;
+    fn silent() -> Self;
+    /// Sets `frames`, if it has that.
+    fn ask(mut own: Self, frames: u32);
+}
+
+pub struct RowAttrs {
+    /// Of the block: sounds to start from, a line each, as `name setting=1 other=2: what it is like`.
+    pub starts: str = ""
+    /// Of the block: what the recordings are that it gets in `load`. Without this it gets none.
+    pub samples: str = ""
+    // Of a setting.
+    pub default: str = ""
+    pub min: str = ""
+    pub max: str = ""
+    pub unit: str = ""
+    /// The sound that goes in which it listens to, unless it is at its default.
+    pub hears: str = ""
+    /// Of a setting of a voice, in place of a doc comment.
+    pub about: str = ""
+    /// Of `frames`.
+    pub step: str = ""
+}
+
+/// What a block writes: `output`, and then any others. `Block` shows how to use it.
+@deriver(block.derive_outputs, attrs: block.OutputAttrs)
+pub trait Outputs {
+    /// Its lines of the contract.
+    fn describe() -> str;
+    fn silent() -> Self;
+    /// The left side of the first, where the memory of a block starts.
+    fn first(own: Self) -> [f32];
+}
+
+/// Of a control.
+pub struct OutputAttrs {
+    pub min: str = ""
+    pub max: str = ""
+    pub unit: str = ""
+}
+
+impl Outputs for [[f32; 128]; 2] {
+    fn describe() -> str { "" }
+    fn silent() -> [[f32; 128]; 2] { [[0.0; 128]; 2] }
+    fn first(own: [[f32; 128]; 2]) -> [f32] { own[0] }
+}
+
+@derive(Copy)
+enum Row {
+    Sound,
+    /// With a value for each sample, or one for all.
+    Setting { moves: bool },
+    Voices { count: u32, of: std.meta.Def },
+    /// How many samples to make.
+    Frames,
+}
+
+pub fn derive_rows(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let fns = both(s, mut b, description(s)?)?
+        let (own, frames) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+        let asks = s.fields().any { field => field.name == "frames" }
+        fns.push(std.meta.ImplFn { name: "ask", overflow: .Default, body: if asks { quote { $own.frames = $frames } } else { quote { () } } })
+        std.meta.emit(b, fns)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+pub fn derive_outputs(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let fns = both(s, mut b, others(s)?)?
+        let own = std.meta.param(mut b, 0)
+        fns.push(std.meta.ImplFn { name: "first", overflow: .Default, body: quote { $own.output[0] } })
+        std.meta.emit(b, fns)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}
+
+/// What `Rows` and `Outputs` both have.
+fn both(s: std.meta.Schema, mut b: std.meta.Builder, text: str) -> Vec<std.meta.ImplFn> fails { std.meta.Refused } {
+    if !(std.meta.layout(s, s.target).repr is .C(_)) {
+        refuse<()>("@repr(C)", "it needs this, as the host finds everything by its place")?
+    }
+    let text = std.meta.str_lit(mut b, text)
+    let inits = silent_fields(s, mut b, s.fields())
+    [
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: quote { $text } },
+        std.meta.ImplFn { name: "silent", overflow: .Default, body: quote { $(s.target) { ..$inits } } },
+    ]
+}
+
+fn silent(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> std.meta.Expr {
+    match std.meta.ty_node(s, ty) {
+        .Array { len, elem } => {
+            let value = silent(s, mut b, elem)
+            std.meta.push_expr(mut b, .ArrayRepeat { len, value })
+        },
+        .Named { def, .. } => {
+            let inits = silent_fields(s, mut b, fields(s, def))
+            quote { $def { ..$inits } }
+        },
+        .Scalar(.U32) => quote { 0u32 },
+        _ => quote { 0.0f32 },
+    }
+}
+
+fn silent_fields(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> Vec<std.meta.FieldInit> {
+    let inits: Vec<std.meta.FieldInit> = []
+    for field in fields { inits.push(std.meta.FieldInit { name: field.name.clone(), value: silent(s, mut b, field.ty) }) }
+    inits
+}
+
+fn fields(s: std.meta.Schema, def: std.meta.Def) -> Vec<std.meta.Field> {
+    if std.meta.def_info(s, def).shape is .Struct { fields, .. } { fields.clone() } else { [] }
+}
+
+fn kind(s: std.meta.Schema, ty: std.meta.Ty) -> Option<Row> {
+    match std.meta.ty_node(s, ty) {
+        .Scalar(.F32) => .Some(.Setting(false)),
+        .Scalar(.U32) => .Some(.Frames),
+        .Named { def, .. } => .Some(.Voices { count: 1, of: def }),
+        .Array { len, elem } => match kind(s, elem) {
+            .Some(.Setting(false)) if len == 128 => .Some(.Setting(true)),
+            .Some(.Setting(true)) if len == 2 => .Some(.Sound),
+            .Some(.Voices { count: 1, of }) => .Some(.Voices { count: len, of }),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn refuse<T>(field: str, reason: str) -> T fails { std.meta.Refused } {
+    fail std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// The text of the contract.
+fn description(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let inputs: Vec<str> = []
+    let settings = ""
+    // The host finds everything by its place, so it is in the order of the contract.
+    let place = 0u64
+    for field in s.fields() {
+        let next = match kind(s, field.ty) {
+            .Some(.Sound) => {
+                inputs.push(field.name.clone())
+                0u64
+            },
+            .Some(.Setting(moves)) => {
+                settings.push(setting(field, moves)?)
+                let hears = std.meta.attr_str(field.attrs, "hears", "")?
+                if !hears.is_empty() {
+                    let input = inputs.find_index({ input => input == hears }) ?? refuse<u64>(field.name, "it hears `$hears`, which is no sound that goes in")?
+                    settings.push("hears ${field.name} ${input + 1}\n")
+                }
+                1u64
+            },
+            .Some(.Voices { count, of }) => {
+                if !(std.meta.layout(s, of).repr is .C(_)) { refuse<()>(field.name, "its struct needs @repr(C), as the host finds everything by its place")? }
+                settings.push("voices $count\n")
+                for field in fields(s, of) {
+                    let .Some(.Setting(moves)) = kind(s, field.ty) else { fail std.meta.Refused { field: field.name.clone(), reason: "a voice has only settings" } }
+                    if s.fields().any({ shared => shared.name == field.name && kind(s, shared.ty) is .Some(.Setting(_)) }) {
+                        refuse<()>(field.name, "both the block and its voices have a setting of this name")?
+                    }
+                    settings.push(setting(field, moves)?)
+                }
+                2u64
+            },
+            .Some(.Frames) if field.name == "frames" => {
+                settings.push("step ${step(field)?}\n")
+                3u64
+            },
+            _ => refuse<u64>(field.name, "it is a sound, `[[f32; 128]; 2]`, a setting, `[f32; 128]` or `f32`, `voices: [block.Voice; N]`, or `frames: u32`")?,
+        }
+        if next < place || place == next && next >= 2 {
+            refuse<()>(field.name, "the order is: sounds that go in, settings, at most one `voices`, and `frames`")?
+        }
+        place = next
+    }
+    let attrs = std.meta.def_attrs(s, s.target)
+    let samples = std.meta.attr_str(attrs, "samples", "")?
+    let samples = if samples.is_empty() { "" } else { "samples ${line(samples)}\n" }
+    let starts = ""
+    for start in std.text.lines(std.meta.attr_str(attrs, "starts", "")?) {
+        if !std.text.trim(start).is_empty() { starts.push("start ${std.text.trim(start)}\n") }
+    }
+    "about ${line(std.meta.def_info(s, s.target).doc)}\ninputs ${inputs.len()}\n$samples$settings$starts"
+}
+
+/// The text of the contract for all outputs but the first.
+fn others(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let fields = s.fields()
+    if fields.is_empty() || fields[0].name != "output" || !(kind(s, fields[0].ty) is .Some(.Sound)) {
+        refuse<()>("output", "the first is `output: [[f32; 128]; 2]`, the sound that every block makes")?
+    }
+    let text = ""
+    for field in fields.view_of()[1..] {
+        let about = line(field.doc)
+        match kind(s, field.ty) {
+            .Some(.Sound) => text.push("output ${field.name} $about\n"),
+            .Some(.Setting(moves)) => {
+                let words = words(field, moves, ["min", "max", "unit"], "@block.Outputs(min: .., max: .., unit: ..)")?
+                text.push("control $words $about\n")
+            },
+            _ => refuse<()>(field.name, "it is a sound, `[[f32; 128]; 2]`, or a control, `[f32; 128]` or `f32`")?,
+        }
+    }
+    text
+}
+
+fn step(field: std.meta.Field) -> str fails { std.meta.Refused } {
+    let step = std.meta.attr_str(field.attrs, "step", "")?
+    if !["1", "2", "4", "8", "16", "32", "64"].any({ right => right == step }) {
+        refuse<()>(field.name, "it needs `@block.Rows(step: ..)`, a power of 2 from 1 to 64")?
+    }
+    step
+}
+
+fn setting(field: std.meta.Field, moves: bool) -> str fails { std.meta.Refused } {
+    let words = words(field, moves, ["default", "min", "max", "unit"], "@block.Rows(default: .., min: .., max: .., unit: ..)")?
+    "param $words ${line(std.meta.attr_str(field.attrs, "about", field.doc)?)}\n"
+}
+
+/// All of a line that are one word each.
+fn words(field: std.meta.Field, moves: bool, keys: [str], usage: str) -> str fails { std.meta.Refused } {
+    let text = "${field.name} ${if moves { "a-rate" } else { "k-rate" }}"
+    for key in keys {
+        let value = std.meta.attr_str(field.attrs, key, "")?
+        if value.is_empty() || value.contains(" ") { refuse<()>(field.name, "it needs `$usage`, each one word")? }
+        text.push(" $value")
+    }
+    text
+}
+
+/// A comment over several lines, as one.
+fn line(doc: str) -> str { std.text.replace(doc, "\n", " ") }
+
+/// The C function that says where a byte is: that of the first zero in a silent output, or at the
+/// end of a text, tells where those are.
+pub extern service Memory {
+    fn zero(@ptr row: [f32], byte: i32, bytes: std.ffi.CSize) -> std.ffi.Ptr<f32> = "memchr";
+    fn end(@ptr text: [u8], byte: i32, bytes: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memchr";
+}
+
+/// The memory a block shares with its host.
+@repr(C)
+struct Shared<R, O> { output: O, rows: R }
+
+struct Running<B: std.Storable, R: std.Storable, O: std.Storable> { block: std.Box<B>, shared: std.Box<Shared<R, O>> }
+
+/// Names a block, from which its rows and outputs follow.
+@derive(Copy)
+pub struct Of<B> {}
+
+/// Where a block finds itself again, as Blood has no globals: the very last bytes of the stack.
+const RUNNING: u64 = 16
+/// Where it finds its samples, each time it starts.
+const LOADED: u64 = 24
+
+/// The memory for some samples, as its host fills it.
+struct Loaded { floats: Vec<f32>, count: u64, at: u64 }
+
+pub fn samples(count: u32, bytes: u32) -> u32 needs { std.Unsafe, Memory } {
+    let floats = Vec.filled((bytes / 4).to_u64(), 0.0f32)
+    let at = Memory.zero(floats, 0, std.ffi.CSize.from_u64(1)).raw()
+    std.ffi.MutPtr.from_raw<u64>(LOADED).write(std.hot.box_new(Loaded { floats: move floats, count: count.to_u64(), at }))
+    at.to_u32()
+}
+
+fn running() -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(RUNNING).read() }
+
+pub fn describe<B: Block<R, O>, R: Rows, O: Outputs>(of: Of<B>) -> u32 needs { Memory } {
+    let text = std.bytes.of_str("${Rows<R>.describe()}${Outputs<O>.describe()}\0")
+    let length = text.len()
+    // Its host reads it after this, so it stays.
+    std.hot.with_box_mut<Vec<u8>, u32>(std.hot.box_new(move text)) { mut text =>
+        (Memory.end(text, 0, std.ffi.CSize.from_u64(length)).raw() + 1 - length).to_u32()
+    }
+}
+
+pub fn prepare<B: Block<R, O> + std.Storable, R: Rows + std.Storable, O: Outputs + std.Storable>(of: Of<B>, rate: f32) -> u32 needs { std.Unsafe, Memory } {
+    if running() != 0 { std.hot.box_drop<Running<B, R, O>>(running()) }
+    let block: B = Block.new(rate)
+    let loaded = std.ffi.MutPtr.from_raw<u64>(LOADED).read()
+    if loaded != 0 {
+        block.load(std.hot.with_box<Loaded, Samples>(loaded) { loaded => Samples.new(loaded.floats.clone(), loaded.count, loaded.at) })
+    }
+    let shared = Shared { output: Outputs<O>.silent(), rows: Rows<R>.silent() }
+    std.ffi.MutPtr.from_raw<u64>(RUNNING).write(std.hot.box_new(Running<B, R, O> { block: std.Box.new(move block), shared: std.Box.new(shared) }))
+    std.hot.with_box_mut<Running<B, R, O>, u32>(running()) { mut running =>
+        let shared = running.shared.view_of()
+        Memory.zero(shared[0].output.first(), 0, std.ffi.CSize.from_u64(1)).raw().to_u32()
+    }
+}
+
+pub fn latency<B: Block<R, O> + std.Storable, R: std.Storable, O: std.Storable>(of: Of<B>) -> u32 needs { std.Unsafe } {
+    std.hot.with_box_mut<Running<B, R, O>, u32>(running()) { mut running => running.block.view_of()[0].latency() }
+}
+
+pub fn reset<B: Block<R, O> + std.Storable, R: std.Storable, O: std.Storable>(of: Of<B>) -> u32 needs { std.Unsafe } {
+    std.hot.with_box_mut<Running<B, R, O>, u32>(running()) { mut running =>
+        let block = running.block.view_of_mut()
+        if block[0].reset() { 1 } else { 0 }
+    }
+}
+
+pub fn process<B: Block<R, O> + std.Storable, R: Rows + std.Storable, O: Outputs + std.Storable>(of: Of<B>, frames: u32) -> u32 needs { std.Unsafe } {
+    std.hot.with_box_mut<Running<B, R, O>, u32>(running()) { mut running =>
+        let block = running.block.view_of_mut()
+        let shared = running.shared.view_of_mut()
+        if make(mut block[0], mut shared[0], frames) { 1 } else { 0 }
+    }
+}
+
+fn make<B: Block<R, O>, R: Rows, O: Outputs>(mut block: B, mut shared: Shared<R, O>, frames: u32) -> bool {
+    shared.rows.ask(frames)
+    // What a longer call left after these is not heard again.
+    if frames < FRAMES.to_u32() { shared.output = Outputs<O>.silent() }
+    block.process(shared.rows, mut shared.output)
+}

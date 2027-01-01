@@ -1,0 +1,36 @@
+namespace main_tests
+
+test "anyone can read what it writes, as any other new file" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } { provide { std.sys.Stdio.Null } {
+        let work = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move work)
+        let folder = work.path()
+        std.sys.Fs.close(std.sys.Fs.open("$folder/other", .CreateNew)?)?
+        let sound = sound.Sound.silent(48000, 4800)
+        sound.write("$folder/a.wav")?
+        let _ = measure.picture(sound, "$folder/a.png")?
+        dsp.new("$folder/a.blood")?
+        dsp.web("$folder/web", ["filter"])?
+        for name in ["a.wav", "a.png", "a.blood", "web/dsp-blocks.js", "web/filter.wasm"] {
+            assert std.sys.Fs.stat("$folder/$name")?.mode == std.sys.Fs.stat("$folder/other")?.mode
+        }
+    } }
+}
+
+test "a note has one pitch" {
+    let said = try {
+        let _ = render.score(r#"[{"at": 0, "length": 1, "note": "A4", "freq": 440}]"#, 1.0)?
+        ""
+    } catch { compile.Failed { reason } => reason }
+    assert said.contains("not both")
+}
+
+test "a note has a time and a length" {
+    for (note, why) in [(r#"{"at": 1e39, "length": 1}"#, "`at` is"), (r#"{"at": 0, "length": 1e39}"#, "`length` must be")] {
+        let said = try {
+            let _ = render.score("[$note]", 1.0)?
+            ""
+        } catch { compile.Failed { reason } => reason }
+        assert said.contains(why)
+    }
+}
