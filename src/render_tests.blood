@@ -1,0 +1,518 @@
+namespace render_tests
+
+const RATE: u32 = 48000
+
+fn set(player: host.Block, settings: [(str, f32)]) -> Vec<Option<render.Value>> fails { compile.Failed } {
+    let values: Vec<Option<render.Value>> = Vec.from_fn(player.description.params.len()) { _ => .None }
+    for (name, value) in settings { values[render.param(player, name)?] = .Some(.Fixed(value)) }
+    values
+}
+
+fn play(player: host.Block, score: str, settings: [(str, f32)], tail: f32) -> sound.Sound needs { wasm.Wasmtime } fails { compile.Failed } {
+    render.play(player, render.Pace { rate: RATE }, [], render.score(score, 1.0)?, set(player, settings)?, .None, tail)?[0].clone()
+}
+
+fn through(effect: host.Block, move inputs: Vec<sound.Sound>, settings: [(str, f32)], tail: f32) -> sound.Sound needs { wasm.Wasmtime } fails { compile.Failed } {
+    render.play(effect, render.Pace { rate: RATE }, inputs, [], set(effect, settings)?, .None, tail)?[0].clone()
+}
+
+fn part(side: Vec<f32>, from: f32, to: f32) -> Vec<f32> {
+    let end = std.num.min(render.frames(to, RATE), side.len())
+    side[std.num.min(render.frames(from, RATE), end)..end].to_vec()
+}
+
+fn peak(heard: sound.Sound, from: f32, to: f32) -> f32 { sound.peak(part(heard.sides[0], from, to)) }
+
+fn energy(samples: [f32]) -> f32 { block.dot(samples, samples) }
+
+/// A tone with a hit in it, far over 0 dB.
+fn loud() -> sound.Sound {
+    let heard = sound.Sound.silent(RATE, 24000)
+    for i in 0..24000 {
+        let hit = if i >= 9000 && i < 9100 { 8.0f32 } else { 1.5 }
+        let turn = std.f32.TAU * i.to_f32() / RATE.to_f32()
+        heard.sides[0][i] = hit * (110.0 * turn).sin()
+        heard.sides[1][i] = hit * (3000.0 * turn).sin()
+    }
+    heard
+}
+
+fn phase(side: Vec<f32>, start: u64, hz: f64) -> f64 {
+    let (re, im) = (0.0f64, 0.0f64)
+    for i in 0..9600 {
+        let x = side[start + i].to_f64() * (0.5 - 0.5 * (std.f64.TAU * i.to_f64() / 9600.0).cos())
+        let (sin, cos) = (std.f64.TAU * hz * (start + i).to_f64() / RATE.to_f64()).sin_cos()
+        re += x * cos
+        im -= x * sin
+    }
+    im.atan2(re)
+}
+
+/// How far the partial nearest `hz` is from it, in cents: by how its phase turns in 50 ms.
+fn cents_off(heard: sound.Sound, hz: f64) -> f64 {
+    let turned = (phase(heard.sides[0], 12400, hz) - phase(heard.sides[0], 10000, hz)) / std.f64.TAU
+    1200.0 * (1.0 + (turned - turned.round()) / 0.05 / hz).log2()
+}
+
+/// Two sines with their own gate and velocity.
+const ORGAN: str = r#"
+namespace organ
+
+/// Sines.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows { pub voices: [block.Voice; 2] }
+
+pub struct Block { rate: f32, phases: [f64; 2] = [0.0; 2] }
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block { Block { rate } }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        for i in 0..block.FRAMES {
+            output[0][i] = 0.0
+            for voice in 0..2 {
+                let heard = rows.voices[voice]
+                own.phases[voice] += (heard.freq[i] / own.rate).to_f64()
+                output[0][i] += (own.phases[voice] * std.f64.TAU).sin().to_f32() * heard.gate[i] * heard.velocity[i]
+            }
+        }
+        false
+    }
+}
+"#
+
+fn compiled(name: str, source: str) -> host.Block needs { std.sys.Env, std.sys.Fs, std.sys.Process, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    let work = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move work)
+    let (path, wasm) = ("${work.path()}/$name", "${work.path()}/made.wasm")
+    std.sys.Fs.write(path, std.bytes.of_str(source))?
+    compile.block(path, embedded.SDK, work.path(), wasm)?
+    host.Block.open(wasm)?
+}
+
+test "a block with voices hears every note" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let organ = compiled("organ.blood", ORGAN)?
+        let chord = r#"{"at": 0, "length": 1, "note": "A3"}, {"at": 0, "length": 1, "note": "E4", "velocity": 0.5}"#
+        let heard = play(organ, r#"[CHORD, {"at": 1.5, "length": 0.5, "note": "C4"}]"#.replace("CHORD", chord), [], 1.0)?
+        for hz in [220.0f64, 329.628] { assert cents_off(heard, hz).abs() < 3.0 }
+        // Both notes, each as loud as it was asked.
+        assert (peak(heard, 0.0, 1.0) - 1.3).abs() < 0.01
+        assert peak(heard, 1.0, 1.5) == 0.0
+        assert heard.len() == render.frames(2.0, RATE)
+
+        let three = r#"[CHORD, {"at": 0.5, "length": 1, "note": "C4"}]"#.replace("CHORD", chord)
+        let refused = try {
+            let _ = play(organ, three, [], 1.0)?
+            ""
+        } catch { compile.Failed { reason } => reason }
+        assert refused.contains("more than 2 notes")
+    }
+}
+
+fn at_an_end(name: str, high: bool) -> f32 needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    let player = host.Block.find(name)?.tried()?
+    let values: Vec<Option<render.Value>> = []
+    for index in 0..player.description.params.len() {
+        let param = player.description.params[index]
+        values.push(if player.description.plays(index) { .None } else { .Some(.Fixed(if high { param.max } else { param.min })) })
+    }
+    let inputs = Vec.from_fn(player.description.inputs) { _ => loud() }
+    let notes = if player.description.voices == 0 { [] } else {
+        render.score(r#"[{"at": 0, "length": 1, "freq": 20}, {"at": 0.2, "length": 1, "freq": 12000}]"#, 1.0)?
+    }
+    // It fails by itself on a value that is not a number.
+    render.play(player, render.Pace { rate: RATE }, inputs, notes, values, .None, 5.0)?[0].peak()
+}
+
+test "every block survives the ends of its ranges" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime, std.tasks.PoolTasks } {
+        let ends: Vec<(str, bool)> = []
+        for (player, _) in host.list()? { for high in [false, true] { ends.push((player.name.clone(), high)) } }
+        // Two loud tones convolved are this loud by right. What runs away gets far beyond.
+        let wrong = std.tasks.par_map_dynamic(ends, 1) { end =>
+            let peak = at_an_end(end.0, end.1) catch { e => return e.reason.clone() }
+            if peak < 1e5 { "" } else { "${end.0} runs away to $peak" }
+        }
+        assert wrong.filter({ wrong => !wrong.is_empty() }) == []
+    }
+}
+
+test "the limiter holds its ceiling and is not late" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let limiter = host.Block.find("limiter")?
+        let limited = through(limiter, [loud()], [("gain", 20.0), ("ceiling", -3.0)], 1.0)?
+        assert limited.peak() <= 10.0f32.pow(-3.0 / 20.0) + 1e-6
+
+        let soft = sound.Sound.silent(RATE, 0)
+        soft.add(loud(), 0, 0.05)
+        let quiet = through(limiter, [soft.clone()], [], 1.0)?
+        assert quiet.len() == soft.len()
+        for side in 0..2 { for i in 0..soft.len() { assert (quiet.sides[side][i] - soft.sides[side][i]).abs() < 1e-5 } }
+    }
+}
+
+/// Seconds of noise that dies, different on both sides.
+fn echo(seconds: f32) -> sound.Sound {
+    let heard = sound.Sound.silent(RATE, render.frames(seconds, RATE))
+    let noise = block.Noise.new(1)
+    for side in 0..2 {
+        for i in 0..heard.len() { heard.sides[side][i] = noise.next() * (-4.0 * i.to_f32() / RATE.to_f32() / seconds).exp() }
+    }
+    heard
+}
+
+/// The block `convolution` with a response.
+fn room(response: sound.Sound) -> host.Block needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    host.Block.find("convolution")?.load([host.Sample { sound: response.clone() }])?
+}
+
+test "convolution is exact and not late" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let response = echo(0.7)
+        let dry = echo(0.5).sides[0].clone()
+        let wet = through(room(response)?, [sound.Sound { rate: RATE, sides: [dry.clone(), dry.clone()] }], [("mix", 1.0), ("movement", 0.0)], 5.0)?
+        for step in 0..wet.len() / 331 {
+            let at = step * 331
+            for side in 0..2 {
+                let sum = 0.0f64
+                for i in (at + 1).saturating_sub(response.len())..std.num.min(dry.len(), at + 1) {
+                    sum += dry[i].to_f64() * response.sides[side][at - i].to_f64()
+                }
+                assert (sum - wet.sides[side][at].to_f64()).abs() < 1e-4
+            }
+        }
+    }
+}
+
+test "a sound from one side fills the place" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let dry = echo(0.5).sides[0].clone()
+        let silence = Vec.filled(dry.len(), 0.0f32)
+        let wet = through(room(echo(1.5))?, [sound.Sound { rate: RATE, sides: [dry, silence] }], [("mix", 1.0)], 5.0)?
+        // How much louder it is on its own side, in dB.
+        let start = energy(part(wet.sides[0], 0.0, 0.02)) / energy(part(wet.sides[1], 0.0, 0.02))
+        let end = energy(part(wet.sides[0], 0.8, 1.5)) / energy(part(wet.sides[1], 0.8, 1.5))
+        assert 10.0 * start.log10() > 20.0
+        assert (10.0 * end.log10()).abs() < 2.0
+    }
+}
+
+test "a place rings as long as asked and is as loud as any other" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let place = host.Block.find("place")?
+        for (size, distance, decay) in [(3.0f32, 1.0f32, 0.5f32), (30.0, 10.0, 2.0), (90.0, 30.0, 6.0)] {
+            let settings = set(place, [("length", size), ("width", size * 0.6), ("height", size * 0.4), ("distance", distance), ("decay", decay), ("bass", 1.0)])?
+            let answer = render.play(place, render.Pace { rate: RATE }, [], [], settings, .None, 20.0)?[0]
+            let found = std.text.split(impulse.clean(answer, 1.0).found, "500 Hz ")
+            let ring = host.number(std.text.split(found[1], " ")[0])?
+            assert (ring / decay - 1.0).abs() < 0.2
+            let loudness = (energy(answer.sides[0]) + energy(answer.sides[1])) / 2.0
+            assert loudness > 0.1 && loudness < 2.0
+        }
+    }
+}
+
+test "a drum rings and never hits the same way twice" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let score = r#"[{"at": 0, "length": 0.1, "freq": 70, "velocity": 0.9}, {"at": 6, "length": 0.1, "freq": 70, "velocity": 0.9}]"#
+        let left = play(host.Block.find("drum")?, score, [], 20.0)?.sides[0].clone()
+        // A boom, not a slap.
+        assert energy(part(left, 0.1, 0.6)) > 0.4 * energy(part(left, 0.0, 0.1))
+        let (first, second) = (part(left, 0.0, 1.0), part(left, 6.0, 7.0))
+        assert energy(Vec.from_fn(first.len()) { i => first[i] - second[i] }) > 0.1 * energy(first)
+    }
+}
+
+test "a note moves a setting for itself only" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let score = r#"[{"at": 0, "length": 1, "freq": 73, "mouth": [[0, -1], [0.5, -1], [0.6, 1]]}, {"at": 2, "length": 1, "freq": 73}]"#
+        let heard = play(host.Block.find("throat")?, score, [("singers", 1.0), ("mouth", -1.0)], 1.0)?
+        assert peak(heard, 0.7, 1.0) > 0.05
+        assert peak(heard, 0.0, 0.5) == 0.0
+        assert peak(heard, 2.0, 3.0) == 0.0
+    }
+}
+
+fn within(heard: sound.Sound, from: f32, to: f32) -> f32 { energy(part(heard.sides[0], from, to)) + energy(part(heard.sides[1], from, to)) }
+
+test "a space starts at once and rings as long and as loud as asked" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let reverb = host.Block.find("reverb")?
+        let hit = sound.Sound.silent(RATE, 1000)
+        for i in 0..1000 { hit.sides[i / 500][i] = (i.to_f32() / RATE.to_f32() * 500.0 * std.f32.TAU).sin() }
+        for (size, decay) in [(5.0f32, 0.4f32), (35.0, 2.0), (100.0, 7.0)] {
+            let heard = through(reverb, [hit.clone()], [("size", size), ("decay", decay), ("bass", 1.0), ("mix", 1.0)], 9.0)?
+            let fell = 10.0 * (within(heard, 0.2 * decay, 1e3) / within(heard, 0.6 * decay, 1e3)).log10()
+            assert (60.0 / fell * 0.4 - 1.0).abs() < 0.12
+            let whole = within(heard, 0.0, 1e3)
+            assert (10.0 * (whole / within(hit, 0.0, 1e3)).log10()).abs() < 2.0
+            let ideal = 1.0 - 10.0f32.pow(-6.0 * 0.1 / decay)
+            assert within(heard, 0.0, 0.1) / whole > ideal / 3.0
+            let alike = block.dot(heard.sides[0], heard.sides[1]).abs()
+            assert alike < 0.2 * (energy(heard.sides[0]) * energy(heard.sides[1])).sqrt()
+        }
+
+        let click = sound.Sound.silent(RATE, host.FRAMES)
+        click.sides[0][0] = 1.0
+        let last = 0.0f32
+        for damp in [2500.0f32, 5000.0, 9000.0, 18000.0] {
+            let left = through(reverb, [click.clone()], [("damp", damp), ("mix", 1.0)], 3.0)?.sides[0].clone()
+            let highs = energy(Vec.from_fn(left.len() - 1) { i => left[i + 1] - left[i] })
+            assert highs > last
+            last = highs
+        }
+    }
+}
+
+/// A recording of a tone that stays, for two seconds.
+fn held(hz: f64, level: f32, rate: u32) -> host.Sample {
+    let side = Vec.from_fn(2 * rate.to_u64()) { i => level * (std.f64.TAU * hz * i.to_f64() / rate.to_f64()).sin().to_f32() }
+    host.Sample { sound: sound.Sound { rate, sides: [side.clone(), side] }, freq: hz.to_f32() }
+}
+
+fn sampler(move samples: Vec<host.Sample>) -> host.Block needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } { host.Block.find("sampler")?.load(move samples)? }
+
+const AS_IT_IS: [(str, f32); 2] = [("vary", 0.0), ("touch", 0.0)]
+
+test "a sampler plays a note as it was recorded, and others in tune, at any rate" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let noise = host.Sample { sound: echo(0.5) }
+        let heard = play(sampler([noise.clone()])?, r#"[{"at": 0, "length": 1, "note": "A4"}]"#, AS_IT_IS, 1.0)?
+        for side in 0..2 { for i in 0..noise.sound.len() { assert (heard.sides[side][i] - noise.sound.sides[side][i]).abs() < 1e-6 } }
+        for rate in [22050u32, 48000, 96000] {
+            let block = sampler([held(220.0, 0.5, rate)])?
+            for hz in [55.0f64, 220.0, 311.0, 880.0] {
+                let made = play(block, r#"[{"at": 0, "length": 0.45, "freq": HZ}]"#.replace("HZ", "$hz"), AS_IT_IS, 1.0)?
+                assert cents_off(made, hz).abs() < 1.0
+                assert (peak(made, 0.1, 0.4) - 0.5).abs() < 0.01
+            }
+        }
+    }
+}
+
+test "what a sampler plays higher does not fold back into hearing" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // An octave up is 32 kHz, which would be heard at 16 kHz.
+        let high = host.Sample { freq: 440.0, ..held(16000.0, 0.5, RATE) }
+        assert peak(play(sampler([move high])?, r#"[{"at": 0, "length": 0.5, "note": "A5"}]"#, AS_IT_IS, 0.0)?, 0.1, 0.4) < 1e-3
+    }
+}
+
+test "a sampler takes the recording nearest in pitch, then in velocity, and takes in turn" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // Each is known by its level, and plays at the velocity it was recorded at.
+        let (soft, hard) = (host.Sample { velocity: 0.25, ..held(110.0, 0.1, RATE) }, host.Sample { velocity: 1.0, ..held(110.0, 0.2, RATE) })
+        let block = sampler([move soft, move hard, host.Sample { velocity: 1.0, ..held(110.0, 0.3, RATE) }, host.Sample { velocity: 1.0, ..held(440.0, 0.4, RATE) }])?
+        for (note, velocity, levels) in [("A2", 0.25f32, [0.1f32, 0.1, 0.1]), ("A2", 1.0, [0.2, 0.3, 0.2]), ("G#3", 1.0, [0.2, 0.3, 0.2]), ("B3", 1.0, [0.4, 0.4, 0.4]), ("C7", 1.0, [0.4, 0.4, 0.4])] {
+            let notes = Vec.from_fn(3) { n => r#"{"at": AT, "length": 0.3, "note": "NOTE", "velocity": VELOCITY}"#.replace("AT", "${0.5 * n.to_f32()}").replace("NOTE", note).replace("VELOCITY", "$velocity") }
+            let heard = play(block, "[${std.text.join(notes, ",")}]", [("vary", 0.0), ("touch", 0.0), ("release", 0.01)], 1.0)?
+            for n in 0..3 {
+                let at = 0.5 * n.to_f32()
+                assert (peak(heard, at + 0.05, at + 0.25) - levels[n]).abs() < 0.01
+            }
+        }
+    }
+}
+
+test "a loop goes round for as long as a note is held, with no click" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // Ends that are half a wave apart, a wave of 218.18 frames, and a whole recording.
+        for loops in [[20000.0f32, 61345.5], [48000.0, 48000.0 + 48000.0 / 220.0], [0.0, 48000.0]] {
+            let block = sampler([host.Sample { loops, ..held(220.0, 0.5, RATE) }])?
+            let heard = play(block, r#"[{"at": 0, "length": 8, "freq": 220}]"#, AS_IT_IS, 1.0)?.sides[0].clone()
+            for n in 0..790 { assert sound.peak(part(heard, 0.01 * n.to_f32(), 0.01 * (n + 1).to_f32())) > 0.49 }
+            let bend = 0.5 * (std.f32.TAU * 220.0 / RATE.to_f32()).pow(2.0)
+            for i in 1u64..8 * 48000 - 1 { assert (heard[i + 1] - 2.0 * heard[i] + heard[i - 1]).abs() < 1.2 * bend }
+        }
+    }
+}
+
+test "a soft note of a sampler is duller, and a hit rings on after its end" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let both = tones([Tone { hz: 220.0, level: 0.2 }, Tone { hz: 5000.0, level: 0.2 }])
+        let block = sampler([host.Sample { sound: both, freq: 220.0, velocity: 1.0 }])?
+        let score = r#"[{"at": 0, "length": 0.01, "freq": 220, "velocity": VELOCITY}]"#
+        for (velocity, duller) in [("1", 0.0f64), ("0.25", 6.0)] {
+            let heard = play(block, score.replace("VELOCITY", velocity), [("vary", 0.0), ("touch", 1.0), ("release", 20.0)], 1.0)?
+            assert ((tone(heard, 220.0, 0.2) - tone(heard, 5000.0, 0.2)) >= duller - 0.1) && heard.len() > 47000
+        }
+    }
+}
+
+/// How high in Hz, how loud and until when in seconds.
+@derive(Copy)
+struct Tone { hz: f64, level: f32, until: f64 = 1.0 }
+
+/// A second of tones.
+fn tones(tones: [Tone]) -> sound.Sound {
+    let heard = sound.Sound.silent(RATE, 48000)
+    for i in 0..48000 {
+        let at = i.to_f64() / RATE.to_f64()
+        for tone in tones {
+            if at >= tone.until { continue }
+            for side in mut heard.sides { side[i] += tone.level * (at * tone.hz * std.f64.TAU).sin().to_f32() }
+        }
+    }
+    heard
+}
+
+/// In dB, how much there is of a tone in the half second that starts at `from`.
+fn tone(heard: sound.Sound, hz: f64, from: f32) -> f64 {
+    let (re, im) = (0.0f64, 0.0f64)
+    let from = render.frames(from, RATE)
+    for i in from..std.num.min(from + 24000, heard.len()) {
+        let (sin, cos) = (i.to_f64() / RATE.to_f64() * hz * std.f64.TAU).sin_cos()
+        re += heard.sides[0][i].to_f64() * cos
+        im += heard.sides[0][i].to_f64() * sin
+    }
+    20.0 * (re.hypot(im) / 12000.0 + 1e-9).log10()
+}
+
+test "the filter cuts the same clean or analog, but only the ladder warms" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let filter = host.Block.find("filter")?
+        for analog in [0.0f32, 1.0] {
+            for (kind, kept, cut) in [(0.0f32, 100.0f64, 4000.0f64), (2.0, 8000.0, 250.0)] {
+                let settings = [("analog", analog), ("kind", kind), ("cutoff", 1000.0f32), ("resonance", 0.0f32)]
+                assert (tone(through(filter, [tones([Tone { hz: kept, level: 0.01 }])], settings, 0.0)?, kept, 0.25) + 40.0).abs() < 1.5
+                assert tone(through(filter, [tones([Tone { hz: cut, level: 0.01 }])], settings, 0.0)?, cut, 0.25) + 40.0 < -44.0
+            }
+            let loud = through(filter, [tones([Tone { hz: 200.0, level: 0.5 }])], [("analog", analog), ("drive", 6.0)], 0.0)?
+            let overtone = tone(loud, 400.0, 0.25) - tone(loud, 200.0, 0.25)
+            assert (overtone > -60.0) == (analog > 0.5)
+        }
+    }
+}
+
+test "the eq sets each band and nothing else" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let eq = host.Block.find("eq")?
+        let click = sound.Sound.silent(RATE, 48000)
+        for side in mut click.sides { side[4800] = 1.0 }
+        let bands = [("sub", 34.0f64, -30.0f32), ("bass", 110.0, 6.0), ("low_mid", 316.0, -9.0), ("mid", 1000.0, 0.0), ("high_mid", 3162.0, 12.0), ("high", 7071.0, -6.0), ("air", 14142.0, 3.0)]
+        let settings: Vec<(str, f32)> = []
+        for (name, _, db) in bands { settings.push((name.clone(), db)) }
+        let made = through(eq, [click.clone()], settings, 0.0)?
+        for (_, hz, asked) in bands { assert (tone(made, hz, 0.0) - tone(click, hz, 0.0) - asked.to_f64()).abs() < 0.5 }
+        assert sound.peak(made.sides[0][..4799]) < 1e-4
+        let still = through(eq, [click.clone()], [], 0.0)?
+        for i in 0..click.len() { assert (click.sides[0][i] - still.sides[0][i]).abs() < 1e-4 }
+    }
+}
+
+/// How the eq changes the low and the high tone of a pad under a lead.
+fn under(lead: Tone) -> (f64, f64) needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    let pad = tones([Tone { hz: 300.0, level: 0.1 }, Tone { hz: 3000.0, level: 0.1 }])
+    let made = through(host.Block.find("eq")?, [pad.clone(), tones([lead])], [("room", 6.0)], 0.0)?
+    (tone(made, 300.0, 0.5) - tone(pad, 300.0, 0.5), tone(made, 3000.0, 0.5) - tone(pad, 3000.0, 0.5))
+}
+
+test "the eq makes room only where and while a second sound is covered" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let (low, high) = under(Tone { hz: 3000.0, level: 0.1 })?
+        assert low.abs() < 0.5 && high >= -6.0 && high < -2.0
+        let (low, high) = under(Tone { hz: 3000.0, level: 1.0 })?
+        assert low.abs() < 0.5 && high.abs() < 0.5
+        let (_, high) = under(Tone { hz: 3000.0, level: 0.1, until: 0.1 })?
+        assert high.abs() < 1.0
+    }
+}
+
+fn started(name: str, start: u64) -> f32 needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    let player = host.Block.find(name)?.tried()?
+    play(player, r#"[{"at": 0, "length": 1, "note": "C3"}]"#, player.description.starts[start].settings, 2.0)?.peak()
+}
+
+test "every sound to start from plays" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime, std.tasks.PoolTasks } {
+        let starts: Vec<(str, u64)> = []
+        for (player, _) in host.list()? { for i in 0..player.description.starts.len() { starts.push((player.name.clone(), i)) } }
+        let wrong = std.tasks.par_map_dynamic(starts, 1) { start =>
+            let peak = started(start.0, start.1) catch { e => return e.reason.clone() }
+            if peak > 0.01 && peak < 1.0 { "" } else { "sound ${start.1 + 1} of ${start.0} peaks at $peak" }
+        }
+        assert wrong.filter({ wrong => !wrong.is_empty() }) == []
+    }
+}
+
+/// In dB, against other tones of the same sound.
+fn level(heard: sound.Sound, hz: f64) -> f64 {
+    let (re, im) = (0.0f64, 0.0f64)
+    for i in 0..12000 {
+        let x = heard.sides[0][24000 + i].to_f64() * (1.0 - (std.f64.TAU * i.to_f64() / 12000.0).cos())
+        let (sin, cos) = (std.f64.TAU * hz * i.to_f64() / RATE.to_f64()).sin_cos()
+        re += x * cos
+        im += x * sin
+    }
+    20.0 * re.hypot(im).log10()
+}
+
+fn chord(synth: host.Block, chord: [f32], analog: f32) -> sound.Sound needs { wasm.Wasmtime } fails { compile.Failed } {
+    let notes: Vec<str> = []
+    for hz in chord { notes.push(r#"{"at": 0, "length": 1, "freq": HZ, "velocity": 1}"#.replace("HZ", "$hz")) }
+    play(synth, "[${std.text.join(notes, ",")}]", [("shape", 0.0), ("level2", 0.0), ("analog", analog), ("touch", 1.0)], 1.0)?
+}
+
+test "a synth is in tune, and a loud chord adds no notes of its own" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let synth = host.Block.find("synth")?
+        for hz in [55.0f32, 440.0, 2500.0] { assert cents_off(chord(synth, [hz], 0.0)?, hz.to_f64()).abs() < 1.0 }
+        let heard = chord(synth, [73.0, 110.0, 233.0, 349.0, 440.0, 587.0], 0.5)?
+        for nobody_played in [587.0f64 - 440.0, 2.0 * 440.0 - 587.0, 2.0 * 587.0 - 440.0] {
+            assert level(heard, nobody_played) - level(heard, 440.0) < -30.0
+        }
+    }
+}
+
+test "a solo synth strikes each note that does not overlap, and every ring dies" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let synth = host.Block.find("synth")?
+        let short = [("solo", 1.0f32), ("decay", 0.1f32), ("sustain", 0.0f32)]
+        let touching = r#"[{"at": 0, "length": 0.5, "note": "A3"}, {"at": 0.5, "length": 0.5, "note": "C4"}]"#
+        assert peak(play(synth, touching, short, 12.0)?, 0.5, 1.0) > 0.05
+        let overlapping = r#"[{"at": 0, "length": 0.5, "note": "A3"}, {"at": 0.4, "length": 0.6, "note": "C4"}]"#
+        assert peak(play(synth, overlapping, short, 12.0)?, 0.5, 1.0) < 0.01
+
+        let struck = [("solo", 1.0f32), ("level", 0.0f32), ("level2", 0.0f32), ("strike", 1.0f32), ("body", 1.0f32), ("ring", 60.0f32)]
+        let heard = play(synth, r#"[{"at": 0, "length": 0.5, "note": "A3"}]"#, struck, 12.0)?
+        assert peak(heard, 10.0, 12.0) < 0.5 * peak(heard, 0.0, 2.0)
+    }
+}
+
+fn two(flute: host.Block, first: str, length: f32, second: str) -> sound.Sound needs { wasm.Wasmtime } fails { compile.Failed } {
+    let score = r#"[{"at": 0, "length": LENGTH, "note": "FIRST"}, {"at": 0.5, "length": 0.5, "note": "SECOND"}]"#
+    play(flute, score.replace("LENGTH", "$length").replace("FIRST", first).replace("SECOND", second), [("vibrato", 0.0)], 1.0)?
+}
+
+/// How far it falls between the notes, in dB.
+fn dip(heard: sound.Sound) -> f32 {
+    let lowest = std.f32.MAX
+    for i in 0..40 { lowest = lowest.min(moment(heard, 0.48 + 0.002 * i.to_f32())) }
+    10.0 * (moment(heard, 0.4).min(moment(heard, 0.7)) / lowest).log10()
+}
+
+fn moment(heard: sound.Sound, at: f32) -> f32 { energy(part(heard.sides[0], at, at + 0.006)) }
+
+test "a flute is in tune and slurs only what a player can" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let flute = host.Block.find("flute")?
+        let slurred = two(flute, "D5", 0.5, "E5")?
+        assert cents_off(slurred, 587.33).abs() < 6.0
+        assert dip(slurred) < 7.0
+        // A gap, or the same note.
+        assert dip(two(flute, "D5", 0.47, "E5")?) > dip(slurred) + 3.0
+        assert dip(two(flute, "D5", 0.5, "D5")?) > dip(slurred) + 3.0
+    }
+}
+
+test "a new block builds and plays in both languages" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        for tone in [compiled("tone.blood", embedded.TEMPLATE_BLOOD)?, compiled("tone.c", embedded.TEMPLATE_C)?] {
+            for hz in [55.0f32, 220.0, 880.0, 2500.0] {
+                let heard = render.play(tone, render.Pace { rate: RATE }, [], [render.Note.single(1.0)], set(tone, [("freq", hz)])?, .None, 1.0)?[0]
+                assert cents_off(heard, hz.to_f64()).abs() < 3.0
+            }
+        }
+    }
+}

@@ -1,0 +1,393 @@
+namespace reverb
+
+/// A real space around a sound, from a small room to an endless hall. Give all parts of a piece the
+/// same one, and the far ones more mix.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    pub input: [[f32; 128]; 2]
+    /// How long the space is: 3 a bathroom, 6 a living room, 15 a studio, 35 a concert hall, 100 a
+    /// cathedral
+    @block.Rows(default: "35", min: "2", max: "200", unit: "m")
+    pub size: f32
+    /// How long it rings: 0.4 in a living room, 1 in a studio, 2 in a concert hall, 7 in a
+    /// cathedral
+    @block.Rows(default: "2", min: "0.1", max: "60", unit: "s")
+    pub decay: f32
+    /// How much longer the lows ring: 1.25 in a warm hall, 0.8 in a tight room
+    @block.Rows(default: "1.25", min: "0.3", max: "3", unit: "ratio")
+    pub bass: f32
+    /// The highs here ring half as long: 2500 between curtains, 5000 between wood, 9000 between
+    /// stone
+    @block.Rows(default: "5000", min: "200", max: "20000", unit: "Hz")
+    pub damp: f32
+    /// Before it starts, on top of the distance to its walls, which keeps the dry sound clear
+    @block.Rows(default: "0", min: "0", max: "0.5", unit: "s")
+    pub predelay: [f32; 128]
+    /// From only the dry sound to only the space
+    @block.Rows(default: "0.25", min: "0", max: "1", unit: "ratio")
+    pub mix: [f32; 128]
+}
+
+/// The paths sound takes at the same time. The first half starts from the left, the other from
+/// the right.
+const PATHS: u64 = 16
+/// Far below hearing. Numbers that fade closer to 0 than this are slow.
+const SILENCE: f32 = 1e-20
+const LONGEST_UNIT: f32 = 0.27
+const LONGEST_PREDELAY: f32 = 0.5
+/// The most seconds between two echoes: through every delay once.
+const LONGEST_GAP: f32 = LONGEST_PREDELAY + 3.1 * LONGEST_UNIT
+
+pub struct Block {
+    rate: f32
+    before: [block.Delay; 2]
+    rumble: [block.Filter; 2] = [block.Filter.new(); 2]
+    /// Walls are not flat: each reflection is many close together.
+    rough: [Delays; 3]
+    /// The first walls.
+    first: Delays
+    first_loss: Walls = Walls {}
+    /// The space itself, where sound goes round.
+    round: Delays
+    round_loss: Walls = Walls {}
+    round_rough: Delays
+    drift: Drift = Drift { noise: block.Noise.new(7) }
+    times: Option<[f32; 16]> = .None
+    space: Option<Space> = .None
+    level: Option<f32> = .None
+    signs: [f32; 16] = signs(48)
+    /// Half of the paths differ, so the two ears have nothing in common.
+    ears: [[f32; 16]; 2]
+    rest: block.Rest = block.Rest.new()
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block {
+        let left = signs(51)
+        let right = left
+        for path in 0..PATHS { if path % 2 == 1 { right[path] = -left[path] } }
+        Block {
+            rate
+            before: [block.Delay.new(LONGEST_PREDELAY, rate), block.Delay.new(LONGEST_PREDELAY, rate)]
+            rough: [Delays.new(41, 0.0, 0.03, rate), Delays.new(42, 0.0, 0.08, rate), Delays.new(43, 0.0, 0.2, rate)]
+            first: Delays.new(44, 0.12, 0.85, rate)
+            round: Delays.new(45, 0.6, 1.6, rate)
+            round_rough: Delays.new(46, 0.0, 0.3, rate)
+            ears: [left, right]
+        }
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        let rate = own.rate
+        let target = Space.new(rows)
+        let space = (own.space ?? target).toward(target, block.glide(0.2, rate / block.FRAMES.to_f32()))
+        own.space = .Some(space)
+        let samples = space.unit * rate
+
+        let rumble = block.Tuning.new(20.0, 0.0, rate)
+        let x = [[0.0f32; 128]; 16]
+        for side in 0..2 {
+            let part = [0.0f32; 128]
+            for i in 0..block.FRAMES {
+                own.before[side].write(rows.input[side][i] + SILENCE)
+                let into = own.before[side].read(rows.predelay[i] * rate + 2.0)
+                part[i] = own.rumble[side].next(into, rumble).high * (2.0 / PATHS.to_f32()).sqrt()
+            }
+            for path in 0..PATHS / 2 { x[side * PATHS / 2 + path] = part }
+        }
+        for rough in mut own.rough {
+            rough.write(x)
+            rough.read(samples, mut x)
+            flip(mut x, own.signs)
+            cross(mut x, PATHS / 2)
+        }
+        own.first.write(x)
+        let first = [[0.0f32; 128]; 16]
+        own.first.read(samples, mut first)
+        let seconds = own.first.times
+        for time in mut seconds { time *= space.unit }
+        let _ = own.first_loss.next(mut first, seconds, space, rate)
+
+        let drift = own.drift.next(block.FRAMES.to_f32() / rate)
+        let times = own.round.times
+        for path in 0..PATHS { times[path] *= space.round * rate * (1.0 + 0.004 * drift[path]) }
+        let round = [[0.0f32; 128]; 16]
+        own.round.read_moving(own.times ?? times, times, mut round)
+        own.times = .Some(times)
+        let rough = 0.0f32
+        for time in own.round_rough.times { rough += time }
+        let seconds = own.round.times
+        for time in mut seconds { time = (time + rough / PATHS.to_f32()) * space.round }
+        let left = own.round_loss.next(mut round, seconds, space, rate)
+
+        let back = round
+        cross(mut back, PATHS)
+        own.round_rough.write(back)
+        own.round_rough.read(space.round * rate, mut back)
+        flip(mut back, own.signs)
+        for path in 0..PATHS { for i in 0..block.FRAMES { back[path][i] += first[path][i] } }
+        cross(mut back, PATHS)
+        own.round.write(back)
+
+        // As much energy as came in, however long it rings.
+        let level = 1.0 / (0.55 + 2.0 * left / (1.0 - left)).sqrt()
+        let was = own.level ?? level
+        own.level = .Some(level)
+        for side in 0..2 {
+            let wet = [0.0f32; 128]
+            for path in 0..PATHS {
+                let near = if path * 2 / PATHS == side { 0.7f32 } else { 0.35f32 }
+                let early = near * (1.25 - 0.6 * own.first.times[path])
+                let ear = own.ears[side][path]
+                for i in 0..block.FRAMES { wet[i] += (first[path][i] * early + round[path][i]) * ear }
+            }
+            for i in 0..block.FRAMES {
+                let wet = wet[i] * block.mix(was, level, part(i))
+                output[side][i] = block.mix(rows.input[side][i], wet, rows.mix[i])
+            }
+        }
+        own.rest.sounds([rows.input, output], (LONGEST_GAP * rate).to_u64())
+    }
+}
+
+/// How far each sample is into its block, for what glides.
+@inline(always)
+fn part(i: u64) -> f32 { (i + 1).to_f32() / block.FRAMES.to_f32() }
+
+/// One delay per path.
+struct Delays {
+    lines: Vec<Vec<f32>>
+    at: u64 = 0
+    /// In units.
+    times: [f32; 16]
+    now: Option<[u64; 16]> = .None
+}
+
+/// The times are between two in units, which the paths fill without a pattern.
+fn Delays.new(seed: u32, shortest: f32, longest: f32, rate: f32) -> Delays {
+    let noise = block.Noise.new(seed)
+    let room = (longest * 1.01 * LONGEST_UNIT * rate).to_u64() + 2 * block.FRAMES
+    let times = [0.0f32; 16]
+    for path in 0..PATHS {
+        let place = (path * 7 + seed.to_u64()) % PATHS
+        times[path] = block.mix(shortest, longest, (place.to_f32() + 0.5 + 0.45 * noise.next()) / PATHS.to_f32())
+    }
+    Delays { lines: Vec.from_fn(PATHS) { _ => Vec.filled(block.power_of_2(room), 0.0) }, times }
+}
+
+fn Delays.write(mut own: Delays, x: [[f32; 128]; 16]) {
+    for path in 0..PATHS { let _ = std.slice.copy_from(mut own.lines[path][own.at..own.at + block.FRAMES], x[path]) }
+    own.at = (own.at + block.FRAMES) & (own.lines[0].len() - 1)
+}
+
+/// What was written last, each path by its own time later. A time that changes fades over.
+fn Delays.read(mut own: Delays, unit: f32, mut out: [[f32; 128]; 16]) {
+    let next = [0u64; 16]
+    for path in 0..PATHS { next[path] = (own.times[path] * unit).to_u64() }
+    let now = own.now ?? next
+    own.now = .Some(next)
+    for path in 0..PATHS {
+        own.echo(path, next[path], mut out[path])
+        if next[path] != now[path] {
+            let old = [0.0f32; 128]
+            own.echo(path, now[path], mut old)
+            for i in 0..block.FRAMES { out[path][i] = block.mix(old[i], out[path][i], part(i)) }
+        }
+    }
+}
+
+fn Delays.echo(own: Delays, path: u64, samples: u64, mut out: [f32; 128]) {
+    let line = own.lines[path].view_of()
+    let start = (own.at + line.len - block.FRAMES - samples) & (line.len - 1)
+    let first = std.num.min(block.FRAMES, line.len - start)
+    let _ = std.slice.copy_from(mut out[..first], line[start..start + first])
+    let _ = std.slice.copy_from(mut out[first..], line[..block.FRAMES - first])
+}
+
+/// What comes out before this moment is written, at times that glide. A cubic between samples
+/// keeps that clean.
+fn Delays.read_moving(own: Delays, from: [f32; 16], to: [f32; 16], mut out: [[f32; 128]; 16]) {
+    for path in 0..PATHS {
+        let line = own.lines[path].view_of()
+        let mask = line.len - 1
+        let from = from[path].max(block.FRAMES.to_f32() + 2.0)
+        let to = to[path].max(block.FRAMES.to_f32() + 2.0)
+        let near = [[0.0f32; 128]; 4]
+        let between = [0.0f32; 128]
+        for i in 0..block.FRAMES {
+            let samples = block.mix(from, to, part(i))
+            let whole = samples.to_u64()
+            between[i] = samples - whole.to_f32()
+            let start = own.at + i + line.len - whole
+            for ago in 0..4 { near[ago][i] = line[(start + 1 - ago) & mask] }
+        }
+        for i in 0..block.FRAMES {
+            let (a, b, c, d, part) = (near[0][i], near[1][i], near[2][i], near[3][i], between[i])
+            let slope = (c - a) * 0.5
+            let bend = a - 2.5 * b + 2.0 * c - 0.5 * d
+            let twist = 1.5 * (b - c) + 0.5 * (d - a)
+            out[path][i] = ((twist * part + bend) * part + slope) * part + b
+        }
+    }
+}
+
+/// Sends every path into every other of its `group`, and keeps the energy: a Hadamard matrix.
+fn cross(mut x: [[f32; 128]; 16], group: u64) {
+    let half = group / 2
+    while half > 0 {
+        for path in 0..PATHS {
+            if path & half != 0 { continue }
+            for i in 0..block.FRAMES {
+                let (a, b) = (x[path][i], x[path + half][i])
+                x[path][i] = a + b
+                x[path + half][i] = a - b
+            }
+        }
+        half /= 2
+    }
+    let keep = 1.0 / group.to_f32().sqrt()
+    for path in 0..PATHS { for i in 0..block.FRAMES { x[path][i] *= keep } }
+}
+
+/// Turns some paths upside down, so that crossing twice is not the same as not crossing.
+fn flip(mut x: [[f32; 128]; 16], signs: [f32; 16]) {
+    for path in 0..PATHS { for i in 0..block.FRAMES { x[path][i] *= signs[path] } }
+}
+
+fn signs(seed: u32) -> [f32; 16] {
+    let noise = block.Noise.new(seed)
+    let signs = [1.0f32; 16]
+    for sign in mut signs { if noise.next() < 0.0 { sign = -1.0 } }
+    signs
+}
+
+/// The settings that say what space it is.
+@derive(Copy, Eq)
+struct Space {
+    /// Seconds in the smallest unit of time of the space: sound in a larger one takes longer to
+    /// meet a wall.
+    unit: f32
+    /// The unit of the part where sound goes round. One that is short for how long it rings has
+    /// too few tones of its own, and sounds like metal.
+    round: f32
+    /// The dB that the lows and the middle lose in a second.
+    low: f32
+    mid: f32
+    damp: f32
+}
+
+fn Space.new(rows: Rows) -> Space {
+    let unit = 0.005 * rows.size.pow(0.75)
+    let mid = 60.0 / rows.decay
+    let round = unit.max(0.012 * rows.decay).min(LONGEST_UNIT)
+    Space { unit, round, low: mid / rows.bass, mid, damp: rows.damp }
+}
+
+fn Space.toward(from: Space, to: Space, amount: f32) -> Space {
+    Space {
+        unit: block.mix(from.unit, to.unit, amount)
+        round: block.mix(from.round, to.round, amount)
+        low: block.mix(from.low, to.low, amount)
+        mid: block.mix(from.mid, to.mid, amount)
+        damp: block.mix(from.damp, to.damp, amount)
+    }
+}
+
+/// What the walls and the air take from each path on its way.
+struct Walls {
+    low: [f32; 16] = [0.0; 16]
+    dull: [f32; 16] = [0.0; 16]
+    space: Option<Space> = .None
+    gains: Gains = Gains {}
+}
+
+@derive(Copy)
+struct Gains {
+    mid: [f32; 16] = [0.0; 16]
+    /// What the lows have more than the middle.
+    low: [f32; 16] = [0.0; 16]
+    /// How far a one-pole goes, which takes the highs.
+    open: [f32; 16] = [0.0; 16]
+}
+
+/// What is left of each path after some `seconds`.
+fn Gains.new(seconds: [f32; 16], space: Space, rate: f32) -> Gains {
+    // What the highs lose per second grows with the square of the frequency. The air alone takes
+    // 10 dB at 4 kHz.
+    let highs = space.mid / (space.damp * space.damp) + 10.0 / (4000.0 * 4000.0)
+    let gains = Gains {}
+    for path in 0..PATHS {
+        let seconds = seconds[path]
+        gains.mid[path] = block.gain(-space.mid * seconds)
+        gains.low[path] = block.gain(-space.low * seconds) - gains.mid[path]
+        // Matched where 3 dB is lost, as a one-pole bends the other way beyond that.
+        let hz = (3.0 / (highs * seconds)).sqrt().min(rate * 0.4)
+        let turn = 2.0 - 2.0 * (std.f32.TAU * hz / rate).cos()
+        let k = (block.gain(2.0 * highs * hz * hz * seconds) - 1.0) / turn
+        gains.open[path] = 2.0 / (1.0 + (1.0 + 4.0 * k).sqrt())
+    }
+    gains
+}
+
+/// `seconds` is how long each path has travelled. Gives the energy of the middle that is left.
+fn Walls.next(mut own: Walls, mut x: [[f32; 128]; 16], seconds: [f32; 16], space: Space, rate: f32) -> f32 {
+    let bass = block.fours(block.glide_hz(400.0, rate))
+    let next = if own.space == .Some(space) { own.gains } else { Gains.new(seconds, space, rate) }
+    let now = if own.space is .None { next } else { own.gains }
+    own.space = .Some(space)
+    own.gains = next
+    // Four paths at once, which is several times faster than path by path.
+    for four in 0..PATHS / 4 {
+        let at = four * 4
+        let low = std.simd.f32x4.load_slice(own.low, at)
+        let dull = std.simd.f32x4.load_slice(own.dull, at)
+        let (mids, lows, opens) = (Glide.new(now.mid, next.mid, at), Glide.new(now.low, next.low, at), Glide.new(now.open, next.open, at))
+        for i in 0..block.FRAMES {
+            let into = std.simd.f32x4.from_array([x[at][i], x[at + 1][i], x[at + 2][i], x[at + 3][i]]) + block.fours(SILENCE)
+            let part = block.fours(part(i))
+            low = low + (into - low) * bass
+            let left = into * mids.at(part) + low * lows.at(part)
+            dull = dull + (left - dull) * opens.at(part)
+            for lane in 0..4 { x[at + lane][i] = dull.lane(lane) }
+        }
+        low.store_slice(mut own.low, at)
+        dull.store_slice(mut own.dull, at)
+    }
+    let energy = 0.0f32
+    for mid in next.mid { energy += mid * mid }
+    energy / PATHS.to_f32()
+}
+
+/// What goes from one value to another in a block, for four paths.
+@derive(Copy)
+struct Glide { from: simd<f32, 4>, by: simd<f32, 4> }
+
+fn Glide.new(from: [f32; 16], to: [f32; 16], at: u64) -> Glide {
+    let from = std.simd.f32x4.load_slice(from, at)
+    Glide { from, by: std.simd.f32x4.load_slice(to, at) - from }
+}
+
+@inline(always)
+fn Glide.at(glide: Glide, part: simd<f32, 4>) -> simd<f32, 4> { glide.from + glide.by * part }
+
+/// A slow drift per path from one random place to the next, as air is never still.
+struct Drift {
+    noise: block.Noise
+    from: [f32; 16] = [0.0; 16]
+    to: [f32; 16] = [0.0; 16]
+    part: [f32; 16] = [0.0; 16]
+}
+
+fn Drift.next(mut own: Drift, seconds: f32) -> [f32; 16] {
+    let places = [0.0f32; 16]
+    for path in 0..PATHS {
+        own.part[path] += seconds / block.mix(0.6, 1.6, path.to_f32() / PATHS.to_f32())
+        if own.part[path] >= 1.0 {
+            own.part[path] -= 1.0
+            own.from[path] = own.to[path]
+            own.to[path] = own.noise.next()
+        }
+        places[path] = block.mix(own.from[path], own.to[path], block.smooth(0.0, 1.0, own.part[path]))
+    }
+    places
+}

@@ -1,0 +1,67 @@
+namespace compile.embed
+
+/// Compiles all built-in blocks, and writes them with the other files that `dsp` carries to
+/// `src/embedded.blood`, as a program in Blood cannot include a file.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        provide { std.tasks.PoolTasks } { write()? }
+        0
+    } catch {
+        compile.Failed { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            1
+        },
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("a file is not text at byte $at")
+            1
+        },
+    }
+}
+
+fn write() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { compile.Failed, std.sys.IoError, std.Malformed } {
+    let sdk: Vec<compile.File> = []
+    for name in compile.SDK { sdk.push(compile.File { name: name.clone(), text: std.sys.Fs.read_text("../sdk/$name")? }) }
+    let sources: Vec<str> = []
+    for entry in std.sys.Fs.list("../blocks")? {
+        if entry.name != "package.blood" && entry.name.ends_with(".blood") { sources.push("../blocks/${entry.name}") }
+    }
+    let work = "../build/blocks"
+    std.sys.Fs.remove_tree(work)?
+    let made = std.tasks.par_map_dynamic<str, Option<str>>(sources, 1) { source =>
+        let name = compile.name(source)
+        try {
+            compile.block(source, sdk, "$work/$name", "$work/$name.wasm")?
+            .None
+        } catch { compile.Failed { reason } => .Some(reason) }
+    }
+    for reason in made {
+        if reason is .Some(reason) { fail compile.Failed { reason: reason.clone() } }
+    }
+
+    let text = "namespace embedded\n\n"
+    for (name, path) in [
+        ("SKILL", "../skill/SKILL.md"),
+        ("SCRIPT", "../web/dsp-blocks.js"),
+        ("TEMPLATE_BLOOD", "../templates/block.blood"),
+        ("TEMPLATE_C", "../templates/block.c"),
+    ] {
+        text.push("pub const $name: str = ${literal(std.sys.Fs.read_text(path)?)}\n")
+    }
+    text.push("pub const SDK: [compile.File; ${sdk.len()}] = [\n")
+    for file in sdk { text.push("    compile.File { name: \"${file.name}\", text: ${literal(file.text)} },\n") }
+    text.push("]\n/// The built-in blocks, in base64.\npub const BLOCKS: [compile.File; ${sources.len()}] = [\n")
+    for source in sources {
+        let name = compile.name(source)
+        let wasm = std.enc.base64_str(std.sys.Fs.read("$work/$name.wasm")?, .Standard)
+        text.push("    compile.File { name: \"$name\", text: \"$wasm\" },\n")
+    }
+    text.push("]\n")
+    std.sys.Fs.write("../src/embedded.blood", std.bytes.of_str(text))?
+}
+
+/// No file has this end in it.
+fn literal(text: str) -> str { "r###\"$text\"###" }

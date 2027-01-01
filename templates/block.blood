@@ -1,0 +1,39 @@
+namespace tone
+
+/// A plain tone with a soft start and end.
+@repr(C) @derive(Copy, block.Rows)
+@block.Rows(starts: "dark bright=0.1: A sound to start from: its settings, then what it is like")
+pub struct Rows {
+    /// How strong its overtone is
+    @block.Rows(default: "0.3", min: "0", max: "1", unit: "ratio")
+    pub bright: [f32; 128]
+    /// How long it takes to start and end
+    @block.Rows(default: "0.02", min: "0.001", max: "2", unit: "s")
+    pub soften: f32
+    pub voice: block.Voice
+    /// How many samples to make. Without this it is always 128
+    @block.Rows(step: "1")
+    pub frames: u32
+}
+
+pub struct Block { rate: f32, phase: f32 = 0.0, level: f32 = 0.0 }
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block { Block { rate } }
+
+    fn reset(mut own: Block) -> bool {
+        own = Block.new(own.rate)
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        let soften = block.glide(rows.soften, own.rate)
+        for i in 0..rows.frames {
+            own.level += (rows.voice.gate[i] * rows.voice.velocity[i] - own.level) * soften
+            own.phase = (own.phase + rows.voice.freq[i] / own.rate).fract()
+            let sound = block.sine(own.phase) + rows.bright[i] * block.sine(2.0 * own.phase)
+            for side in 0..2 { output[side][i] = 0.4 * own.level * sound }
+        }
+        block.heard(output)
+    }
+}

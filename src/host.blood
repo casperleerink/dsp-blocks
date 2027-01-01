@@ -1,0 +1,433 @@
+/// Finds a block, reads what it says of itself, and runs it.
+namespace host
+
+pub const FRAMES: u64 = block.FRAMES
+/// Where a project keeps its own blocks and those of others.
+pub const FOLDER: str = "blocks"
+
+pub struct Param {
+    pub name: str
+    /// How many values it has per call of `process`: `FRAMES`, or 1 at k-rate.
+    pub values: u64
+    pub default: f32
+    pub min: f32
+    pub max: f32
+    pub unit: str
+    pub about: str
+}
+
+/// What comes out: a stereo sound, or a control.
+pub struct Output { pub name: str, pub about: str = "", pub control: Option<Control> = .None }
+
+/// A value that can move a setting of another block.
+pub struct Control {
+    /// As of a `Param`.
+    pub values: u64
+    pub min: f32
+    pub max: f32
+    pub unit: str
+}
+
+/// Settings that make a sound of their own, to go on from.
+pub struct Start {
+    pub name: str
+    pub settings: Vec<(str, f32)>
+    pub about: str
+}
+
+pub struct Description {
+    pub about: str = ""
+    /// The first is the sound that every block makes.
+    pub outputs: Vec<Output> = [Output { name: "output" }]
+    pub inputs: u64 = 0
+    /// What the recordings are that it plays, if it does.
+    pub samples: str = ""
+    /// How many notes one copy hears at the same time.
+    pub voices: u64 = 0
+    /// Those of the whole block, and then those of each voice.
+    pub params: Vec<Param> = []
+    /// How many of them are of the whole block.
+    pub shared: u64 = 0
+    /// It can make any multiple of this many samples at a time, up to `FRAMES`.
+    pub step: u64 = FRAMES
+    pub starts: Vec<Start> = []
+}
+
+fn Description.parse(text: str) -> Description fails { compile.Failed } {
+    let description = Description {}
+    for line in std.text.lines(text) {
+        description.read(line) catch { e => fail e.at("in its description, line `$line`") }
+    }
+    if description.about.is_empty() { fail compile.Failed { reason: "its description has no `about`" } }
+    for start in description.starts {
+        for (name, value) in start.settings {
+            let right = if description.param(name) is .Some(param) { description.params[param].takes(value) } else { false }
+            if !right { fail compile.Failed { reason: "its start `${start.name}` has no such setting: $name=$value" } }
+        }
+    }
+    description
+}
+
+fn Description.read(mut own: Description, line: str) fails { compile.Failed } {
+    let space = std.text.find(line, " ") ?? line.len()
+    let rest = line[std.num.min(space + 1, line.len())..].clone()
+    match line[..space] {
+        "about" => { own.about = rest },
+        "inputs" => { own.inputs = count(rest)? },
+        "samples" => {
+            if rest.is_empty() { fail compile.Failed { reason: "samples are: about" } }
+            own.samples = rest
+        },
+        "output" | "control" => {
+            let output = if line[..space] == "output" { Output.parse(rest)? } else { Output.parse_control(rest)? }
+            if own.output(output.name) is .Some(_) { fail compile.Failed { reason: "it has an output `${output.name}` already" } }
+            own.outputs.push(output)
+        },
+        "voices" => {
+            if own.voices > 0 { fail compile.Failed { reason: "it has voices already" } }
+            own.voices = count(rest)?
+        },
+        "param" => {
+            own.params.push(Param.parse(rest)?)
+            if own.voices == 0 { own.shared += 1 }
+        },
+        "step" => {
+            own.step = count(rest)?
+            if own.step == 0 || own.step > FRAMES || FRAMES % own.step != 0 { fail compile.Failed { reason: "a step is a power of 2, from 1 to 64" } }
+        },
+        "start" => own.starts.push(Start.parse(rest)?),
+        // From a later version of the contract. No such line changes where anything is.
+        _ => {},
+    }
+}
+
+fn count(text: str) -> u64 fails { compile.Failed } {
+    std.num.parse_u64(text) catch { _ => fail compile.Failed { reason: "`$text` is not a count" } }
+}
+
+pub fn number(text: str) -> f32 fails { compile.Failed } {
+    let number = std.num.parse_f32(std.text.trim(text)) ?? std.f32.NAN
+    if !number.is_finite() { fail compile.Failed { reason: "`$text` is not a number" } }
+    number
+}
+
+pub fn Description.param(own: Description, name: str) -> Option<u64> { own.params.find_index({ param => param.name == name }) }
+
+pub fn Description.output(own: Description, name: str) -> Option<u64> { own.outputs.find_index({ output => output.name == name }) }
+
+/// Whether it is of a voice and the host itself plays it. Notes and people set all others.
+pub fn Description.plays(own: Description, param: u64) -> bool {
+    param >= own.shared && (own.params[param].name == "gate" || own.params[param].name == "onset")
+}
+
+/// Where an output is in the memory of the block, in floats.
+fn Description.output_place(own: Description, output: u64) -> u64 {
+    let place = 0u64
+    for before in own.outputs.view_of()[..output] { place += if before.control is .Some(control) { control.values } else { 2 * FRAMES } }
+    place
+}
+
+fn Description.input_place(own: Description, input: u64) -> u64 { own.output_place(own.outputs.len()) + input * 2 * FRAMES }
+
+/// Where a setting is.
+fn Description.place(own: Description, param: u64, voice: u64) -> u64 {
+    let place = own.input_place(own.inputs)
+    for index in 0..own.params.len() {
+        let values = own.params[index].values
+        if index < param { place += values }
+        if index >= own.shared { place += voice * values }
+    }
+    place
+}
+
+fn Description.size(own: Description) -> u64 { own.place(own.params.len(), own.voices.saturating_sub(1)) }
+
+/// `name what it is`
+fn Output.parse(text: str) -> Output fails { compile.Failed } {
+    let words = std.text.splitn(text, " ", 2)
+    if words.len() < 2 { fail compile.Failed { reason: "an output is: name about" } }
+    Output { name: words[0].clone(), about: words[1].clone() }
+}
+
+fn Output.parse_control(text: str) -> Output fails { compile.Failed } {
+    let words = std.text.splitn(text, " ", 6)
+    if words.len() < 6 { fail compile.Failed { reason: "a control is: name rate min max unit about" } }
+    let control = Control { values: values(words[1])?, min: number(words[2])?, max: number(words[3])?, unit: words[4].clone() }
+    if control.min >= control.max { fail compile.Failed { reason: "min must be below max" } }
+    Output { name: words[0].clone(), about: words[5].clone(), control: .Some(control) }
+}
+
+/// How many there are per call at a rate.
+fn values(rate: str) -> u64 fails { compile.Failed } {
+    match rate {
+        "a-rate" => FRAMES,
+        "k-rate" => 1,
+        _ => fail compile.Failed { reason: "the rate is a-rate or k-rate, not `$rate`" },
+    }
+}
+
+/// `name setting=1 other=2: what it is like`
+fn Start.parse(text: str) -> Start fails { compile.Failed } {
+    let parts = std.text.splitn(text, ": ", 2)
+    if parts.len() < 2 { fail compile.Failed { reason: "a start is `name setting=1 other=2: what it is like`" } }
+    let words = std.text.split(parts[0], " ")
+    let settings: Vec<(str, f32)> = []
+    for word in words.view_of()[1..] {
+        let setting = std.text.splitn(word, "=", 2)
+        if setting.len() < 2 { fail compile.Failed { reason: "`$word` is not setting=value" } }
+        settings.push((setting[0].clone(), number(setting[1])?))
+    }
+    Start { name: words[0].clone(), settings, about: parts[1].clone() }
+}
+
+fn Param.parse(text: str) -> Param fails { compile.Failed } {
+    let words = std.text.splitn(text, " ", 7)
+    if words.len() < 7 { fail compile.Failed { reason: "a param is: name rate default min max unit about" } }
+    let values = values(words[1])?
+    let (default, min, max) = (number(words[2])?, number(words[3])?, number(words[4])?)
+    if min >= max || default < min || default > max { fail compile.Failed { reason: "the default must be between min and max" } }
+    Param { name: words[0].clone(), values, default, min, max, unit: words[5].clone(), about: words[6].clone() }
+}
+
+pub fn Param.takes(own: Param, value: f32) -> bool { value >= own.min && value <= own.max }
+
+/// A recording of one note, which a block can play. `sdk/block.h` says what each means.
+pub struct Sample { pub sound: sound.Sound, pub freq: f32 = 440.0, pub velocity: f32 = 0.8, pub loops: [f32; 2] = [0.0; 2] }
+
+/// The fewest frames that can go round.
+const SHORTEST: f32 = 16.0
+
+fn Sample.check(own: Sample) fails { compile.Failed } {
+    let (from, to) = (own.loops[0], own.loops[1])
+    let reason = if own.sound.len() == 0 {
+        "it is empty"
+    } else if !(own.freq > 0.0 && own.freq.is_finite()) {
+        "its pitch must be above 0 Hz"
+    } else if !(own.velocity >= 0.0 && own.velocity <= 1.0) {
+        "its `velocity` is from 0 to 1"
+    } else if to != 0.0 && !(from >= 0.0 && to >= from + SHORTEST && to <= own.sound.len().to_f32()) {
+        "its `loop` is [start, end] in seconds, within the sound and at least ${SHORTEST.to_u64()} samples long"
+    } else {
+        return
+    }
+    fail compile.Failed { reason }
+}
+
+pub struct Block {
+    pub name: str
+    pub description: Description
+    pub wasm: Vec<u8>
+    priv module: wasm.Module
+    priv samples: Vec<Sample> = []
+}
+
+/// The same block with the recordings it plays.
+pub fn Block.load(move own: Block, move samples: Vec<Sample>) -> Block fails { compile.Failed } {
+    if own.description.samples.is_empty() { fail compile.Failed { reason: "`${own.name}` plays no samples" } }
+    if samples.is_empty() { fail compile.Failed { reason: "there are no samples in it" } }
+    for i in 0..samples.len() { samples[i].check() catch { e => fail e.at("sample ${i + 1}") } }
+    own.samples = move samples
+    own
+}
+
+/// The same block, with something to play if it needs that: two takes of a tone that dies, and one an
+/// octave up that goes round.
+pub fn Block.tried(move own: Block) -> Block fails { compile.Failed } {
+    if own.description.samples.is_empty() { return own }
+    let samples = Vec.from_fn(3) { n =>
+        let freq = if n < 2 { 110.0f32 } else { 220.0 }
+        let side = Vec.from_fn(24000) { i => 0.5 * block.sine(i.to_f32() * freq / 48000.0) * (-4e-5 * i.to_f32()).exp() }
+        Sample { sound: sound.Sound { rate: 48000, sides: [side.clone(), side] }, freq }
+    }
+    samples[1].sound.sides[1] = Vec.filled(24000, 0.1)
+    samples[2].loops = [12000.0, 23000.0]
+    own.load(move samples)?
+}
+
+/// A path of a `.wasm`, or a name: of the project's `blocks/` first, then of the built-in.
+pub fn Block.find(name: str) -> Block needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    if name.ends_with(".wasm") { return Block.open(name)? }
+    let path = "$FOLDER/$name.wasm"
+    if std.sys.Fs.exists(path) ?? false { return Block.open(path)? }
+    for file in embedded.BLOCKS { if file.name == name { return built_in(file)? } }
+    fail compile.Failed { reason: "no block `$name`. `dsp list` shows them all" }
+}
+
+pub fn Block.open(path: str) -> Block needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail compile.Failed { reason: "$e" } }
+    Block.new(compile.name(path), move bytes) catch { e => fail e.at(path) }
+}
+
+fn built_in(file: compile.File) -> Block needs { wasm.Wasmtime } fails { compile.Failed } {
+    let bytes = std.enc.base64_decode_vec(file.text, .Standard) catch { _ => fail compile.Failed { reason: "`${file.name}` is broken" } }
+    Block.new(file.name, move bytes)?
+}
+
+fn Block.new(name: str, move bytes: Vec<u8>) -> Block needs { wasm.Wasmtime } fails { compile.Failed } {
+    let module = wasm.Module.new(bytes)?
+    let running = module.start()?
+    defer running.close()
+    let description = Description.parse(running.text(running.call(running.function("describe")?, [])?.to_u64())?)?
+    Block { name: name.clone(), description, wasm: move bytes, module }
+}
+
+/// The blocks a project can use, and whether each is its own.
+pub fn list() -> Vec<(Block, bool)> needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    let blocks: Vec<(Block, bool)> = []
+    for entry in std.sys.Fs.list(FOLDER) ?? [] {
+        if entry.name.ends_with(".wasm") { blocks.push((Block.open("$FOLDER/${entry.name}")?, true)) }
+    }
+    for file in embedded.BLOCKS {
+        if !blocks.any({ block => block.0.name == file.name }) { blocks.push((built_in(file)?, false)) }
+    }
+    blocks.sort_by({ a, b => a.0.name.cmp(b.0.name) })
+    blocks
+}
+
+/// One running copy of a block, with its own memory.
+pub linear struct Running {
+    priv wasm: wasm.Running
+    priv process: wasm.Item
+    /// Only of a block with a `step` under `FRAMES`.
+    priv process_frames: Option<wasm.Item>
+    priv reset: Option<wasm.Item>
+    priv at: u64
+    /// How many samples later a sound comes out than it went in.
+    pub latency: u64
+}
+
+pub fn Block.start(own: Block, rate: u32) -> Running needs { wasm.Wasmtime } fails { compile.Failed } {
+    let running = own.module.start()?
+    errdefer running.close()
+    if !own.description.samples.is_empty() {
+        if own.samples.is_empty() {
+            fail compile.Failed { reason: "`${own.name}` needs --samples: a sound, or a JSON file of more. They are: ${own.description.samples}" }
+        }
+        give(running, own.samples)?
+    }
+    let process = running.function("process")?
+    let process_frames: Option<wasm.Item> = if own.description.step < FRAMES { .Some(running.function("process_frames")?) } else { .None }
+    let reset: Option<wasm.Item> = if running.exports("reset") { .Some(running.function("reset")?) } else { .None }
+    let prepare = running.function("prepare")?
+    let at = (running.call(prepare, [wasm.Value.number(rate.to_f32())]) catch { e =>
+        fail e.at(if own.samples.is_empty() { "its `prepare`" } else { "its `prepare`, where it takes its samples (`load` in Blood)" })
+    }).to_u64()
+    if at % 4 != 0 { fail compile.Failed { reason: "`prepare` gives $at, which is no place for a float" } }
+    if at + own.description.size() * 4 > running.memory_size() {
+        fail compile.Failed { reason: "`prepare` points outside its memory" }
+    }
+    let latency = if running.exports("latency") { running.call(running.function("latency")?, [])?.to_i32() } else { 0 }
+    if latency < 0 { fail compile.Failed { reason: "its `latency` is $latency samples" } }
+    Running { wasm: move running, process, process_frames, reset, at, latency: latency.to_u64() }
+}
+
+/// How many bytes a `struct sample` of the contract takes.
+const HEAD: u64 = 32
+
+/// Puts the samples in the memory of a block that has not started yet.
+fn give(running: wasm.Running, samples: Vec<Sample>) needs { wasm.Wasmtime } fails { compile.Failed } {
+    // Both sides of a mono sound are the same, so that is there once.
+    let sides = samples.map { sample => if std.slice.eq(sample.sound.sides[0], sample.sound.sides[1]) { 1u64 } else { 2 } }
+    let size = samples.len() * HEAD
+    for i in 0..samples.len() { size += sides[i] * samples[i].sound.len() * 4 }
+    if size > std.i32.MAX.to_u64() { fail compile.Failed { reason: "its samples take ${size / 1000000} MB, which is more than it can hold" } }
+    let at = running.call(running.function("samples")?, [wasm.Value.count(samples.len().to_u32()), wasm.Value.count(size.to_u32())])?.to_u64()
+    if at == 0 { fail compile.Failed { reason: "it has no room for ${size / 1000000} MB of samples" } }
+    if at % 4 != 0 || at + size > running.memory_size() { fail compile.Failed { reason: "`samples` gives $at, where they cannot be" } }
+    let heads: Vec<u8> = Vec.with_capacity_u8(samples.len() * HEAD)
+    let next = at + samples.len() * HEAD
+    for i in 0..samples.len() {
+        let Sample { sound, freq, velocity, loops } = samples[i]
+        let bytes = sound.len() * 4
+        heads.push_u32_le(next.to_u32())
+        heads.push_u32_le((next + (sides[i] - 1) * bytes).to_u32())
+        heads.push_u32_le(sound.len().to_u32())
+        for x in [sound.rate.to_f32(), freq, velocity, loops[0], loops[1]] { heads.push_u32_le(x.to_bits()) }
+        for side in 0..sides[i] {
+            running.write(next, sound.sides[side])
+            next += bytes
+        }
+    }
+    running.write_bytes(at, heads)
+}
+
+/// Whether it runs as the contract says.
+pub fn Block.check(own: Block) needs { wasm.Wasmtime } fails { compile.Failed } {
+    let own = own.clone().tried()?
+    let running = own.start(48000)?
+    defer running.close()
+    let first = running.sample(own.description)?
+    if running.reset()? && running.sample(own.description)? != first {
+        fail compile.Failed { reason: "after its `reset` it does not sound as it did after `prepare`" }
+    }
+    let _ = running.process(own.description.step)?
+}
+
+/// A second of its sound, with a note and noise that stop halfway.
+fn Running.sample(own: Running, description: Description) -> Vec<u32> needs { wasm.Wasmtime } fails { compile.Failed } {
+    let noise = block.Noise.new(1)
+    let sample: Vec<u32> = []
+    for call in 0..376 {
+        let sounds = call < 188
+        for input in 0..description.inputs { for side in 0..2 {
+            let row = [0.0f32; 128]
+            if sounds { for x in mut row { x = 0.5 * noise.next() } }
+            own.set_input(description, input, side, row)
+        } }
+        for index in 0..description.params.len() {
+            let param = description.params[index]
+            let value = if !description.plays(index) { param.default } else if param.name == "gate" && !sounds { 0.0 } else { 1.0 }
+            for voice in 0..(if index < description.shared { 1 } else { description.voices }) {
+                own.set_param(description, index, voice, [value; 128])
+            }
+        }
+        let _ = own.process(FRAMES)?
+        for output in 0..description.outputs.len() {
+            for side in own.output(description, output) { for x in side { sample.push(x.to_bits()) } }
+        }
+    }
+    sample
+}
+
+pub fn Running.close(move own: Running) needs { wasm.Wasmtime } {
+    let Running { wasm, .. } = move own
+    wasm.close()
+}
+
+pub fn Running.set_input(own: Running, description: Description, input: u64, side: u64, values: [f32; 128]) needs { wasm.Wasmtime } {
+    own.wasm.write(own.at + (description.input_place(input) + side * FRAMES) * 4, values)
+}
+
+/// `voice` is 0 for a setting of the whole block. The block may count on it to stay.
+pub fn Running.set_param(own: Running, description: Description, param: u64, voice: u64, values: [f32; 128]) needs { wasm.Wasmtime } {
+    own.wasm.write(own.at + description.place(param, voice) * 4, values[..description.params[param].values])
+}
+
+/// Goes back to how it started, for another note. Gives whether it can. What was set stays.
+pub fn Running.reset(own: Running) -> bool needs { wasm.Wasmtime } fails { compile.Failed } {
+    let .Some(reset) = own.reset else { return false }
+    (own.wasm.call(reset, []) catch { e => fail e.at("its `reset`") }) != 0
+}
+
+/// Makes the next samples, a multiple of the `step` of the block. They are the first of each row.
+/// Gives whether anything can still be heard after them by itself.
+pub fn Running.process(own: Running, frames: u64) -> bool needs { wasm.Wasmtime } fails { compile.Failed } {
+    if frames < FRAMES && own.process_frames is .Some(process) {
+        return (own.wasm.call(process, [wasm.Value.count(frames.to_u32())]) catch { e => fail e.at("its `process_frames`") }) != 0
+    }
+    (own.wasm.call(own.process, []) catch { e => fail e.at("its `process`") }) != 0
+}
+
+/// The rows of an output. Both sides of a control are the same.
+pub fn Running.output(own: Running, description: Description, output: u64) -> [[f32; 128]; 2] needs { wasm.Wasmtime } {
+    let at = own.at + description.output_place(output) * 4
+    let sides = [[0.0f32; 128]; 2]
+    if description.outputs[output].control is .Some(control) {
+        own.wasm.read(at, mut sides[0][..control.values])
+        if control.values == 1 { sides[0] = [sides[0][0]; 128] }
+        sides[1] = sides[0]
+    } else {
+        for side in 0..2 { own.wasm.read(at + side * FRAMES * 4, mut sides[side]) }
+    }
+    sides
+}

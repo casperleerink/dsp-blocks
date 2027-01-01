@@ -1,0 +1,14 @@
+Package {
+    name: "dsp"
+    entry: "dsp.main"
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "block", allow_ffi: true }
+        Dep { name: "compile", caps: [.Fs, .Process, .Scheduler, .Stdio] }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["memcpy", "strnlen", "wasm_*", "wasmtime_*"]
+        common: Link { libs: ["wasmtime"], ld_flags: ["-Lvendor/lib"] }
+    }
+}

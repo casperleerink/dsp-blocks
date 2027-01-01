@@ -1,0 +1,479 @@
+namespace throat
+
+/// Low throat singers, one man or a group, who chant a single line. Notes that touch slide into
+/// each other; a gap is a new breath. Best from A1 to A2. Give each note a vowel and a mouth, and
+/// it is a syllable.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    /// How many
+    @block.Rows(default: "8", min: "1", max: "12", unit: "count")
+    pub singers: [f32; 128]
+    /// How much each is someone else: his body, timing and vowels, and when he skips a phrase to
+    /// breathe
+    @block.Rows(default: "1", min: "0", max: "1", unit: "ratio")
+    pub apart: [f32; 128]
+    /// How rough he gets when he pushes, so with velocity. Soft notes stay clean
+    @block.Rows(default: "0.5", min: "0", max: "1", unit: "ratio")
+    pub rasp: [f32; 128]
+    /// 0 u, 1 o, 2 a, 3 e, 4 i. Move it within a long note: [[0,0],[0.8,2],[2,1]]
+    @block.Rows(default: "1.6", min: "0", max: "4", unit: "vowel")
+    pub vowel: [f32; 128]
+    /// 1 open, 0 closed as in m, -1 shut. [[0,0],[0.09,0],[0.17,1]] says ma,
+    /// [[0,-1],[0.05,-1],[0.08,1]] says ba
+    @block.Rows(default: "1", min: "-1", max: "1", unit: "ratio")
+    pub mouth: [f32; 128]
+    /// The body: 1 a big man, 0.8 a woman, 1.4 a giant
+    @block.Rows(default: "1", min: "0.6", max: "1.5", unit: "ratio")
+    pub size: [f32; 128]
+    /// At its widest, on long notes
+    @block.Rows(default: "14", min: "0", max: "100", unit: "cents")
+    pub vibrato: [f32; 128]
+    /// How loud he breathes in after a phrase. For one singer, up close
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub inhale: [f32; 128]
+    pub voices: [block.Voice; 2]
+    @block.Rows(step: "32")
+    pub frames: u32
+}
+
+/// How often the line is read. Everything a body does is slower than this.
+const STEP: u64 = 32
+const SINGERS: u64 = 12
+/// The most a singer is behind the line, in steps.
+const BEHIND: u64 = 1024
+
+/// u, o, a, e, i: the way the mouth opens and then widens. Hz of the five resonances.
+const VOWELS: [[f32; 5]; 5] = [
+    [304.0, 720.0, 2160.0, 2800.0, 3920.0],
+    [448.0, 768.0, 2200.0, 2840.0, 3920.0],
+    [688.0, 1080.0, 2280.0, 2920.0, 3960.0],
+    [480.0, 1680.0, 2360.0, 2960.0, 4000.0],
+    [272.0, 2080.0, 2600.0, 3120.0, 4040.0],
+]
+const WIDTHS: [f32; 5] = [85.0, 100.0, 140.0, 210.0, 320.0]
+/// How strongly each resonance sounds, relaxed and pushed. Their signs alternate, as in a tube.
+const LEVELS: [[f32; 2]; 5] = [[1.0, 1.0], [-0.55, -0.9], [0.3, 1.15], [-0.22, -1.0], [0.15, 0.6]]
+/// What passes the throat without a resonance, relaxed and pushed.
+const PAST: [f32; 2] = [0.013, 0.038]
+
+/// The line at one moment.
+@derive(Copy)
+struct Moment {
+    held: bool = false
+    /// Counts the notes, so a singer knows a new one.
+    note: u32 = 0
+    /// The note began while the one before was still held.
+    slides: bool = false
+    /// In semitones.
+    key: f32 = 0.0
+    velocity: f32 = 0.0
+    vowel: f32 = 0.0
+    mouth: f32 = 0.0
+}
+
+pub struct Block {
+    rate: f32
+    onsets: [f32; 2] = [0.0; 2]
+    playing: u64 = 0
+    now: Moment = Moment {}
+    line: Vec<Moment>
+    /// Counts the steps.
+    at: u64 = 0
+    /// The last of them in which a note was held.
+    held_at: u64 = 0
+    singers: Vec<Singer>
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block {
+        Block { rate, line: Vec.filled(BEHIND, Moment {}), singers: Vec.from_fn(SINGERS) { index => Singer.new(index) } }
+    }
+
+    fn reset(mut own: Block) -> bool {
+        own.onsets = [0.0; 2]
+        own.playing = 0
+        own.now = Moment {}
+        std.slice.fill(mut own.line, Moment {})
+        own.at = 0
+        own.held_at = 0
+        for index in 0..SINGERS { own.singers[index] = Singer.new(index) }
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        output = [[0.0; 128]; 2]
+        let start = 0u64
+        while start < rows.frames.to_u64() {
+            own.listen(start, rows)
+            let singers = rows.singers[start].round().clamp(1.0, SINGERS.to_f32())
+            let count = singers.to_u64()
+            for index in 0..count {
+                let sound = [0.0f32; 32]
+                own.singers[index].step(own.line, own.at, count, start, rows, own.rate, mut sound)
+                let place = 0.8 * ((2 * index + 1).to_f32() / singers - 1.0)
+                for side in 0..2 {
+                    let to = if side == 0 { -place } else { place }
+                    let gain = 2.4 * ((1.0 + to) / 2.0).sqrt() / singers.sqrt()
+                    for i in 0..STEP { output[side][start + i] += gain * sound[i] }
+                }
+            }
+            start += STEP
+        }
+        // A singer who is behind still has to begin or to breathe.
+        (own.held_at > 0 && own.at < own.held_at + BEHIND) || own.singers.any({ singer => singer.sings }) || block.heard(output)
+    }
+}
+
+/// Reads where the line is: the note that began last, of those that are held.
+fn Block.listen(mut own: Block, i: u64, rows: Rows) {
+    let was_held = own.now.held
+    own.now.held = false
+    for index in 0..2 {
+        if rows.voices[index].onset[i] != own.onsets[index] {
+            own.onsets[index] = rows.voices[index].onset[i]
+            own.playing = index
+            own.now.note += 1
+            own.now.slides = was_held
+        }
+        if rows.voices[index].gate[i] > 0.5 { own.now.held = true }
+    }
+    own.now.key = 69.0 + 12.0 * (rows.voices[own.playing].freq[i].max(5.0) / 440.0).log2()
+    own.now.velocity = rows.voices[own.playing].velocity[i]
+    own.now.vowel = rows.vowel[i]
+    own.now.mouth = rows.mouth[i]
+    own.at += 1
+    own.line[own.at % BEHIND] = own.now
+    if own.now.held { own.held_at = own.at }
+}
+
+struct Singer {
+    index: u64
+    chance: block.Noise
+    /// Their own, as rounding can move a beat by a sample, which may change nothing else.
+    cords: block.Noise
+    // The body, which stays.
+    size: f32
+    cents: f32
+    rasp: f32
+    dark: f32
+    late: f32
+    pitch_wander: Wander
+    level_wander: Wander
+    mouth_wander: Wander
+    rasp_wander: Wander
+    vibrato_wander: Wander
+    // This phrase.
+    phrases: u64 = 0
+    sings: bool = false
+    /// How many steps he is behind the line.
+    behind: u64 = 0
+    waits: u64 = 0
+    note: u32 = 0
+    begun: f32 = 0.0
+    held: f32 = 0.0
+    /// Seconds since the line let go, and how long he goes on.
+    after: f32 = 0.0
+    goes_on: f32 = 0.0
+    scoop: f32 = 0.0
+    settles: f32 = 0.1
+    vowel: f32 = 0.0
+    before: f32 = 0.0
+    slides: bool = false
+    // The sound.
+    effort: f32 = 0.0
+    vibrato: f32 = 0.0
+    controls: Option<Controls> = .None
+    phase: f32 = 0.0
+    tilted: f32 = 0.0
+    beat: u32 = 0
+    beats: u32 = 2
+    stays: i32 = 12
+    cycle_length: f32 = 1.0
+    cycle_level: f32 = 1.0
+    resonances: [Resonance; 5] = [Resonance {}; 5]
+    /// Seconds since he took a breath.
+    gasp: f32 = 1e9
+    gasp_length: f32 = 0.4
+    gasps: [block.Filter; 3] = [block.Filter.new(); 3]
+}
+
+/// What the cords do, which glides from step to step.
+@derive(Copy)
+struct Controls { hz: f32, level: f32, open: f32, tilt: f32, air: f32 }
+
+fn Controls.toward(from: Controls, to: Controls, along: f32) -> Controls {
+    Controls {
+        hz: block.mix(from.hz, to.hz, along)
+        level: block.mix(from.level, to.level, along)
+        open: block.mix(from.open, to.open, along)
+        tilt: block.mix(from.tilt, to.tilt, along)
+        air: block.mix(from.air, to.air, along)
+    }
+}
+
+/// A value that wanders between -1 and 1.
+struct Wander { hz: f32, from: f32, to: f32, at: f32 = 0.0 }
+
+fn Wander.new(hz: f32, mut chance: block.Noise) -> Wander { Wander { hz, from: chance.next(), to: chance.next() } }
+
+fn Wander.next(mut own: Wander, seconds: f32, mut chance: block.Noise) -> f32 {
+    own.at += own.hz * seconds
+    if own.at >= 1.0 {
+        own.at -= 1.0
+        own.from = own.to
+        own.to = chance.next()
+    }
+    block.mix(own.from, own.to, block.smooth(0.0, 1.0, own.at))
+}
+
+/// A band around one resonance, 1 at its top, that moves with every sample.
+@derive(Copy)
+struct Resonance {
+    /// Tangent, width and level, and how far each moves in a sample.
+    now: [f32; 3] = [0.0; 3]
+    step: [f32; 3] = [0.0; 3]
+    begun: bool = false
+    a: f32 = 0.0
+    b: f32 = 0.0
+}
+
+fn Resonance.tune(mut own: Resonance, hz: f32, width: f32, level: f32, rate: f32) {
+    let hz = hz.min(0.45 * rate)
+    let to = [(std.f32.PI * hz / rate).tan(), width / hz, level]
+    if !own.begun { own.now = to }
+    own.begun = true
+    for i in 0..3 { own.step[i] = (to[i] - own.now[i]) / STEP.to_f32() }
+}
+
+@inline
+fn Resonance.next(mut own: Resonance, x: f32) -> f32 {
+    for i in 0..3 { own.now[i] += own.step[i] }
+    let (g, k, level) = (own.now[0], own.now[1], own.now[2])
+    let high = (x - (k + g) * own.a - own.b) / (1.0 + g * (g + k))
+    let band = g * high + own.a
+    let low = g * band + own.b
+    own.a = g * high + band
+    own.b = g * band + low
+    band * k * level
+}
+
+fn Singer.new(index: u64) -> Singer {
+    let seed = index.to_u32() * 7717 + 61
+    let chance = block.Noise.new(seed)
+    let pitch_wander = Wander.new(2.3, mut chance)
+    let level_wander = Wander.new(3.1, mut chance)
+    let mouth_wander = Wander.new(1.3, mut chance)
+    let rasp_wander = Wander.new(1.9, mut chance)
+    let vibrato_wander = Wander.new(0.9, mut chance)
+    let (size, cents, rasp, dark) = (chance.next(), chance.next(), chance.next(), chance.next())
+    let late = 0.5 + 0.5 * chance.next()
+    Singer {
+        index, chance, cords: block.Noise.new(seed + 1)
+        size, cents, rasp, dark, late
+        pitch_wander, level_wander, mouth_wander, rasp_wander, vibrato_wander
+    }
+}
+
+/// Follows the line in his own time, and gives the next samples.
+fn Singer.step(mut own: Singer, line: [Moment], at: u64, count: u64, i: u64, rows: Rows, rate: f32, mut sound: [f32; 32]) {
+    let seconds = STEP.to_f32() / rate
+    let apart = rows.apart[i]
+    if own.waits > 0 {
+        own.waits -= 1
+        own.behind += 1
+    }
+    // Between phrases he catches up, but not past the start of the next one.
+    let usual = if count > 1 { (0.08 * apart * own.late / seconds).to_u64() } else { 0 }
+    while !own.sings && own.waits == 0 && own.behind > usual && read(line, at, own.behind).note == own.note {
+        own.behind -= 1
+    }
+    if !own.sings { own.behind = std.num.max(own.behind, std.num.min(usual, own.behind + 1)) }
+    let moment = read(line, at, own.behind)
+
+    if moment.note != own.note && moment.held && own.waits == 0 {
+        if own.sings && moment.slides {
+            own.note = moment.note
+            own.held = 0.0
+            own.slides = true
+        } else {
+            own.begin(moment, count, apart, seconds)
+        }
+    }
+    let inhale = own.inhale(rows.inhale[i], seconds)
+    if own.sings && own.waits == 0 {
+        own.sing(moment, i, rows, count > 1, rate, mut sound)
+        own.begun += seconds
+        own.held += seconds
+        if !moment.held {
+            own.after += seconds
+            if own.after > own.goes_on + 0.5 {
+                own.sings = false
+                own.gasp = 0.0
+            }
+        }
+    }
+    if inhale > 0.0 { own.breathe(inhale, rate, mut sound) }
+}
+
+fn read(line: [Moment], at: u64, behind: u64) -> Moment {
+    line[(at + BEHIND - std.num.min(behind, BEHIND - 1)) % BEHIND]
+}
+
+/// Never two phrases the same: he comes in, bends up and lets go in his own time.
+fn Singer.begin(mut own: Singer, moment: Moment, count: u64, apart: f32, seconds: f32) {
+    let group = count > 1
+    own.note = moment.note
+    own.phrases += 1
+    // Now and then someone needs a breath while the others go on.
+    own.sings = !group || own.phrases % count == own.index || own.chance.next() < 1.0 - 0.35 * apart
+    own.waits = if group { (0.09 * apart * (0.5 + 0.5 * own.chance.next()) / seconds).to_u64() } else { 0 }
+    own.goes_on = if group { 0.06 * apart * (1.0 + own.chance.next()) } else { 0.0 }
+    own.scoop = 0.18 + apart * (0.3 + 0.45 * (1.0 + own.chance.next()))
+    own.settles = 0.07 + 0.1 * (1.0 + own.chance.next())
+    own.vowel = 0.3 * apart * own.chance.next()
+    own.begun = 0.0
+    own.held = 0.0
+    own.after = 0.0
+    own.before = moment.key
+    own.slides = false
+    own.effort = moment.velocity
+    own.controls = .None
+    own.resonances = [Resonance {}; 5]
+    own.phase = 0.0
+    own.tilted = 0.0
+    own.gasp = 1e9
+}
+
+fn Singer.sing(mut own: Singer, moment: Moment, i: u64, rows: Rows, group: bool, rate: f32, mut sound: [f32; 32]) {
+    let apart = rows.apart[i]
+    let seconds = STEP.to_f32() / rate
+    let (begun, held) = (own.begun, own.held)
+    let ending = if moment.held { 0.0 } else { block.smooth(own.goes_on - 0.02, own.goes_on + 0.16, own.after - 1e-4) }
+
+    // Leans into a note that turns out to be long, then lets go of it a little.
+    let lean = 1.0 - 0.12 * block.smooth(0.05, 0.3, held) + 0.26 * block.smooth(0.35, 1.2, held)
+        - 0.18 * block.smooth(1.3, 2.8, held)
+    own.effort += (moment.velocity * lean - own.effort) * (seconds / 0.035).min(1.0)
+    let (key, dip) = (moment.key, 0.0f32)
+    if own.slides {
+        // A wider step takes longer.
+        let time = 0.045 + 0.007 * (moment.key - own.before).abs().min(9.0)
+        key = block.mix(own.before, moment.key, block.smooth(0.0, time, held))
+        dip = block.smooth(0.0, 0.02, held) * (1.0 - block.smooth(0.03, 0.12, held))
+        if held > time { own.before = moment.key }
+    } else {
+        own.before = moment.key
+    }
+
+    // There soon after the note, widest where it leans in, and gone with it.
+    let depth = block.smooth(0.14, 0.6, held) * (1.0 - 0.65 * block.smooth(1.0, 2.2, held)) * (0.35 + 0.8 * own.effort)
+    let wobble = own.vibrato_wander.next(seconds, mut own.chance)
+    own.vibrato = (own.vibrato + (5.0 + 0.4 * depth + 0.35 * wobble) * seconds).fract()
+    let vibrato = (std.f32.TAU * own.vibrato).sin() * depth * rows.vibrato[i]
+
+    let effort = own.effort * (1.0 - 0.5 * ending) * (1.0 + 0.05 * own.level_wander.next(seconds, mut own.chance))
+    let effort = effort.clamp(0.02, 1.2)
+    let cents = if apart > 0.0 { own.cents * (11.0 + 12.0 * apart) } else { 0.0 }
+    let key = key + (vibrato + cents) / 100.0 + 0.13 * own.pitch_wander.next(seconds, mut own.chance)
+        - 0.7 * ending - own.scoop * (1.0 - block.smooth(0.0, own.settles, begun))
+    let hz = 440.0 * ((key - 69.0) / 12.0).exp2()
+    // The cords start loose and end loose: breath first, then the tone.
+    let press = (effort * block.smooth(-0.03, 0.09, begun) * (1.0 - 0.8 * ending)).min(1.0)
+    let closed = 1.0 - moment.mouth.clamp(0.0, 1.0)
+    let push = 0.9 * (own.effort - 0.6)
+    let level = block.smooth(0.0, 0.05, begun)
+        * (1.0 - ending)
+        * block.mix(1.0, 0.45, closed)
+        * (1.0 + moment.mouth.min(0.0))
+        * (0.8 * (1.0 + push / 0.6)).max(0.04)
+        * block.gain(0.0005 * vibrato * 100.0 - 2.0 * dip)
+    let controls = Controls {
+        hz
+        level
+        open: block.mix(0.85, 0.42, press)
+        tilt: 585.0 * (0.4 * apart * own.dark).exp() * (press * 3.4).exp2() * block.mix(1.0, 0.3, closed)
+        air: 0.045 * (1.3 - 0.8 * press)
+    }
+    let from = own.controls ?? controls
+    own.controls = .Some(controls)
+
+    let vowel = moment.vowel + (0.08 + 0.12 * apart) * own.mouth_wander.next(seconds, mut own.chance) + own.vowel
+    let vowel = block.mix(vowel, 0.0, closed).clamp(0.0, 4.0)
+    let index = std.num.min(vowel.to_u64(), 3)
+    let size = (0.14 * apart * own.size).exp() / rows.size[i]
+    for number in 0..5 {
+        let (one, two) = (VOWELS[index][number], VOWELS[index + 1][number])
+        let place = one * (two / one).pow(vowel - index.to_f32()) * size
+        if number == 0 { place = place.max(1.02 * hz) }
+        // Pushed, the upper three close up: the ring that carries over an orchestra.
+        if number >= 2 {
+            let ring = 2520.0 * size + 380.0 * (number.to_f32() - 2.0) - 300.0
+            place = block.mix(place, ring, 0.55 * press)
+        }
+        let width = WIDTHS[number] * block.mix(1.6, 1.1, press)
+        own.resonances[number].tune(place, width, block.mix(LEVELS[number][0], LEVELS[number][1], press), rate)
+    }
+
+    // The rasp is what pushing does. He also creaks a little as he starts and ends.
+    let rasp = rows.rasp[i] * (if group { 1.0 + 0.45 * apart * own.rasp } else { 1.0 })
+    let creak = rasp * apart * (0.35 * (1.0 - block.smooth(0.02, 0.18, begun)) + 0.25 * ending)
+    let comes = 1.0 + 0.55 * apart * own.rasp_wander.next(seconds, mut own.chance)
+    let growl = (rasp * block.mix(0.12, 1.2, block.smooth(0.35, 1.0, press)) * comes + creak).clamp(0.0, 1.0)
+    let rough = 0.009 + 0.0135 * apart * growl
+    let past = (1.0 - closed) * block.mix(PAST[0], PAST[1], press)
+
+    for sample in 0..STEP {
+        let now = from.toward(controls, (sample + 1).to_f32() / STEP.to_f32())
+        let step = (now.hz * own.cycle_length / rate).min(0.4)
+        own.phase += step
+        if own.phase >= 1.0 {
+            own.phase -= 1.0
+            own.beat = (own.beat + 1) % own.beats
+            own.stays -= 1
+            if own.stays < 0 {
+                // A rasp slips: mostly every second beat of the cords is weak, at times two of three.
+                own.beats = if own.cords.next() < 1.0 - 0.6 * apart * growl { 2 } else { 3 }
+                own.stays = (50.0 + 38.0 * own.cords.next()).to_i32()
+            }
+            let weak = if own.beat == 0 { 0.0f32 } else { 1.0f32 }
+            // No two beats of the cords are the same.
+            own.cycle_length = 1.0 + rough * own.cords.next() + growl * 0.05 * (2.0 * weak - 1.0)
+            own.cycle_level = 1.0 + (0.075 + 0.1 * apart * growl) * own.cords.next() - 0.75 * growl * weak
+        }
+        let (pulse, flow) = (0.0f32, 0.0f32)
+        if own.phase < now.open {
+            let x = own.phase / now.open
+            pulse = 2.0 * x - 3.0 * x * x
+            flow = 6.75 * x * x * (1.0 - x)
+        }
+        // The cords slap shut: a corner that folds back into the highs unless it is rounded.
+        let shut = (own.phase - now.open) / step
+        if shut.abs() < 1.0 {
+            let round = 0.5 * (1.0 - shut.abs()) * (1.0 - shut.abs())
+            pulse += if shut < 0.0 { round } else { -round }
+        }
+        let noise = own.chance.next() * now.air * (0.25 + flow) * 1.6 * (1.0 + 1.5 * apart * growl * flow)
+        own.tilted += block.glide_hz(now.tilt.min(0.4 * rate), rate) * (pulse * own.cycle_level - own.tilted)
+        let x = now.level * (own.tilted + noise)
+        let out = past * x
+        for resonance in mut own.resonances { out += resonance.next(x) }
+        sound[sample] = out
+    }
+}
+
+/// How loud the breath after a phrase is: it swells, and stops short.
+fn Singer.inhale(mut own: Singer, inhale: f32, seconds: f32) -> f32 {
+    if own.gasp == 0.0 { own.gasp_length = 0.32 + 0.12 * own.chance.next() }
+    own.gasp += seconds
+    let along = own.gasp / own.gasp_length
+    if along > 1.0 { return 0.0 }
+    0.06 * inhale * block.smooth(0.0, 0.7, along) * (1.0 - block.smooth(0.82, 0.99, along))
+}
+
+fn Singer.breathe(mut own: Singer, level: f32, rate: f32, mut sound: [f32; 32]) {
+    let bands = [block.Tuning.new(500.0, 0.7, rate), block.Tuning.new(850.0, 0.7, rate), block.Tuning.new(2400.0, 0.7, rate)]
+    for i in 0..STEP {
+        let x = level * own.chance.next()
+        for band in 0..3 { sound[i] += own.gasps[band].next(x, bands[band]).band }
+    }
+}

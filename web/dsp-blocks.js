@@ -11,201 +11,453 @@
 //   space.connect(context.destination);
 //   space.parameters.get("mix").linearRampToValueAtTime(0.6, context.currentTime + 2);
 //
-//   // One note or hit, which cleans up after itself.
+//   // One note or hit of any instrument, as a node of its own that cleans up after itself.
 //   tone.play({ freq: 440, length: 0.2 }).connect(space);
 //
-//   // A block with `voices` is one node that hears all notes.
+//   // Or one node that stays, for all notes. It hears as many at once as the block has voices.
 //   const brass = horn.node({ players: 6 });
 //   brass.connect(space);
 //   // Any setting can move within the note: [[seconds, value], ...] from its start.
 //   brass.note({ at: context.currentTime + 1, length: 2, freq: [[0, 220], [0.1, 247]], velocity: 0.8 });
 //
-//   // A sound that goes in from the first moment, here an impulse response as input 1.
-//   const wav = await fetch("hall.wav").then((response) => response.arrayBuffer());
-//   const hall = convolution.node({ mix: 0.3 }, { 1: await context.decodeAudioData(wav) });
+//   // Recordings that a block plays: a sound, the JSON file that `dsp run --samples` takes, or a list of
+//   // the same, in which a `file` can also be an AudioBuffer. Each node holds all of them, so play the
+//   // notes of an instrument on one node.
+//   const convolution = await loadBlock(context, "convolution.wasm", { samples: "hall.wav" });
+//   const sampler = await loadBlock(context, "sampler.wasm", { samples: "piano.json" });
+//   const bell = await loadBlock(context, "sampler.wasm", { samples: [{ file: buffer, note: "C4", loop: [0.8, 2.1] }] });
+//
+//   // A sound to start from, of those that `dsp info synth` shows.
+//   const lead = synth.node({ ...synth.starts.lead, cutoff: 2000 });
+//
+//   // A block can have more outputs than its sound. `follower.outputs` lists them. Here its control
+//   // `envelope` opens a filter: 0 is the 200 Hz it is set to, and 1 is 3800 Hz more.
+//   const voice = follower.node();
+//   const warm = filter.node({ cutoff: 200 });
+//   voice.connect(new GainNode(context, { gain: 3800 }), follower.output("envelope")).connect(warm.parameters.get("cutoff"));
+//
+//   // How many samples later a sound comes out than it went in, at the rate of the context.
+//   const late = limiter.latency / context.sampleRate;
+//
+//   // Where the browser can, 32 samples at a time and not 128, so that a key is heard sooner. A block
+//   // that cannot make so few waits for more, which is in its `latency`.
+//   const quick = new AudioContext({ latencyHint: 0, renderSizeHint: 32 });
+//
+// A node whose block breaks, with a value that is not a number, falls silent with a `processorerror`.
 
-/** Loads a block once per context. `url` is its .wasm. */
-export async function loadBlock(context, url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${url}: ${response.status}`);
-  const wasm = await response.arrayBuffer();
+const FRAMES = 128;
+/** The settings of a voice that only `note` sets. */
+const PLAYED = ["gate", "onset"];
+
+/**
+ * Loads a block once per context. `url` is its .wasm, and `samples` the recordings it plays, if it does.
+ * A note of `play` that is over leaves its copy of the block to a next one, if the block has a `reset`.
+ * `ready` is how many copies there are from the start. If more notes than that sound at once, more are
+ * made, and kept.
+ */
+export async function loadBlock(context, url, { samples, ready = samples ? 1 : 4 } = {}) {
+  const wasm = await (await get(url)).arrayBuffer();
   const { exports } = (await WebAssembly.instantiate(wasm)).instance;
-  const { inputs, voices, params } = parse(exports);
+  const { outputs, inputs, voices, params, voice, step, starts, samples: about } = parse(describe(exports));
+  if (about && !samples) throw new Error(`${url} needs \`samples\`. They are: ${about}`);
+  if (samples && !about) throw new Error(`${url} plays no samples`);
+  const recordings = samples && (await record(context, samples));
+  // As they are in its memory, each an AudioParam: `freq`, or `freq1`, `freq2` where there are more voices.
+  const named = (name, number) => (voices > 1 ? `${name}${number}` : name);
+  const numbers = Array.from({ length: voices }, (_, index) => index + 1);
+  const rows = [...params, ...numbers.flatMap((number) => voice.map((param) => ({ ...param, name: named(param.name, number) })))].map(
+    (param) => ({ ...param, values: param.automationRate === "a-rate" ? FRAMES : 1 }),
+  );
+  const size = [...outputs, ...rows].reduce((sum, { values }) => sum + values, inputs * 2 * FRAMES);
+
+  const at = start(exports, recordings, context.sampleRate);
+  if (at % 4 !== 0 || at + size * 4 > exports.memory.buffer.byteLength) {
+    throw new Error(`${url}: \`prepare\` gives ${at}, where its floats cannot be`);
+  }
+  if (step < FRAMES && !exports.process_frames) throw new Error(`${url} has a \`step\`, but no \`process_frames\``);
+  const quantum = context.renderQuantumSize ?? FRAMES;
+  // The biggest part that both a quantum and a step are made of. With less than a step at a time, the
+  // block has to wait for the rest of it.
+  const part = Math.min(step, quantum & -quantum);
+  const latency = (exports.latency?.() ?? 0) + step - part;
+
   const name = `dsp-block-${++loaded}`;
-  const source = `(${worklet})(${JSON.stringify({ name, inputs, params, quiet: 1e-5 })})`;
+  const bytes = Array.from(new Uint8Array(wasm), (byte) => String.fromCharCode(byte)).join("");
+  const spare = recordings ? Math.max(1, ready) : voices > 0 && inputs === 0 ? ready : 0;
+  const loads = `${name}-samples`;
+  const given = { name, loads, bytes, outputs, inputs, rows, size, step, part, spare, waits: !!recordings, FRAMES, quiet: 1e-6 };
+  const source = `(${worklet})(${JSON.stringify(given)}, ${start})`;
   const script = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
   await context.audioWorklet.addModule(script);
   URL.revokeObjectURL(script);
+  // Nodes are made in order on the audio thread, so this one is there before any that plays.
+  if (recordings) new AudioWorkletNode(context, loads, { numberOfInputs: 0, processorOptions: { recordings } });
+
+  const every = [...params, ...voice.filter(({ name }) => !PLAYED.includes(name))];
+  const check = (settings) => {
+    for (const setting of Object.keys(settings)) {
+      if (!every.some((param) => param.name === setting)) {
+        throw new Error(`${url} has no "${setting}". It has: ${every.map((param) => param.name).join(", ")}`);
+      }
+    }
+  };
 
   /**
    * The block as an AudioWorkletNode, until you disconnect it. Settings left out keep their default.
-   * `sounds` are AudioBuffers by input, which start with the block, in place of what is connected.
+   * With `until`, a time, it ends by itself once nothing can be heard after that. It is silent before
+   * the time `from`.
    */
-  const node = (settings = {}, sounds = {}, once = false) => {
-    for (const setting of Object.keys(settings)) {
-      if (!params.some((param) => param.name === setting)) {
-        throw new Error(`${url} has no "${setting}". It has: ${params.map((param) => param.name).join(", ")}`);
-      }
-    }
+  const node = (settings = {}, until = Infinity, from = 0) => {
+    check(settings);
+    const parameterData = Object.fromEntries(
+      Object.entries(settings).flatMap(([name, value]) =>
+        voice.some((param) => param.name === name) ? numbers.map((number) => [named(name, number), value]) : [[name, value]],
+      ),
+    );
     const made = new AudioWorkletNode(context, name, {
       numberOfInputs: inputs,
-      outputChannelCount: [2],
-      parameterData: settings,
-      processorOptions: { wasm, once, sounds: Object.entries(sounds).map(sides) },
+      numberOfOutputs: outputs.length,
+      outputChannelCount: outputs.map(({ control }) => (control ? 1 : 2)),
+      parameterData,
+      processorOptions: { from, until },
     });
-    if (voices > 0) made.note = player(context, made, voices, settings);
+    if (voices > 0) made.note = player(context, made, { params, voice, voices, named, check, settings });
     return made;
   };
 
   /** Plays one note of an instrument, `length` seconds from the time `at`. */
-  const play = ({ at = context.currentTime, length = 0.2, ...settings } = {}) => {
-    const note = node(settings, {}, true);
-    note.parameters.get("gate").setValueAtTime(1, at).setValueAtTime(0, at + length);
-    return note;
+  const play = ({ at = 0, length = 0.2, ...settings } = {}) => {
+    if (voices === 0) throw new Error(`${url} plays no notes`);
+    const fixed = Object.entries(settings).filter(([, value]) => typeof value === "number");
+    const start = Math.max(at, context.currentTime);
+    const made = node(Object.fromEntries(fixed), start + length, start);
+    made.note({ at: start, length, ...settings });
+    return made;
   };
 
-  return { params, node, play };
+  /** The number of an output, for `connect`. */
+  const output = (name) => {
+    const index = outputs.findIndex((output) => output.name === name);
+    if (index < 0) throw new Error(`${url} has no output "${name}". It has: ${outputs.map(({ name }) => name).join(", ")}`);
+    return index;
+  };
+
+  return { params: every, outputs, output, starts, latency, node, play };
 }
 
 let loaded = 0;
 
-/** The input a sound goes to, and its left and right. */
-function sides([input, buffer]) {
-  const right = Math.min(1, buffer.numberOfChannels - 1);
-  return [Number(input), [buffer.getChannelData(0), buffer.getChannelData(right)]];
+async function get(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: ${response.status}`);
+  return response;
+}
+
+/** The recordings that `samples` stands for, each as `start` gives it to a block. */
+async function record(context, samples) {
+  let list = samples;
+  let folder;
+  if (typeof samples === "string") {
+    list = [{ file: samples }];
+    if (/\.json$/.test(samples)) {
+      const response = await get(samples);
+      folder = response.url;
+      list = await response.json();
+    }
+  }
+  if (!Array.isArray(list) || list.length === 0) throw new Error("`samples` is a sound, a .json file, or a list with at least one");
+  return Promise.all(
+    list.map(async ({ file, note, freq = note === undefined ? 440 : frequency(note), velocity = 0.8, loop = [0, 0], ...other }, index) => {
+      const fail = (reason) => {
+        throw new Error(`sample ${index + 1}: ${reason}`);
+      };
+      for (const name of Object.keys(other)) fail(`it has no "${name}". It has: file, note, freq, velocity, loop`);
+      if (!file) fail("it has no `file`");
+      const url = folder ? new URL(file, folder).href : file;
+      const buffer = typeof file === "string" ? await context.decodeAudioData(await (await get(url)).arrayBuffer()) : file;
+      const loops = loop.map((seconds) => seconds * buffer.sampleRate);
+      const [from, to] = loops;
+      if (!(freq > 0 && freq < Infinity)) fail("its pitch must be above 0 Hz");
+      if (!(velocity >= 0 && velocity <= 1)) fail("its `velocity` is from 0 to 1");
+      if (to !== 0 && !(from >= 0 && to >= from + 16 && to <= buffer.length)) {
+        fail("its `loop` is [start, end] in seconds, within the sound and at least 16 samples long");
+      }
+      const sides = Array.from({ length: Math.min(2, buffer.numberOfChannels) }, (_, side) => buffer.getChannelData(side));
+      return { sides, rate: buffer.sampleRate, freq, velocity, loops };
+    }),
+  );
+}
+
+/** Of `C4`, `Bb3`, `F#5` or a MIDI number. */
+function frequency(note) {
+  const [, letter, signs, octave] = /^([A-G])([#b]*)(-?\d+)$/i.exec(note) ?? [];
+  const named = () => {
+    if (!letter) throw new Error(`"${note}" is not a note such as C4, F#3 or Bb2`);
+    const sharp = [...signs].reduce((sum, sign) => sum + (sign === "#" ? 1 : -1), 0);
+    return (Number(octave) + 1) * 12 + "C D EF G A B".indexOf(letter.toUpperCase()) + sharp;
+  };
+  return 440 * 2 ** (((typeof note === "number" ? note : named()) - 69) / 12);
+}
+
+/**
+ * Gives a block its recordings, if it plays any, and starts it. Gives where the floats it shares are. This
+ * also runs on the audio thread, so it sees nothing of this file.
+ */
+function start(block, recordings, rate) {
+  if (recordings) {
+    // As many floats as `struct sample` of sdk/block.h takes.
+    const HEAD = 8;
+    const size = recordings.reduce((sum, { sides }) => sum + HEAD + sides.length * sides[0].length, 0);
+    const at = size * 4 < 2 ** 31 ? block.samples(recordings.length, size * 4) >>> 0 : 0;
+    if (at === 0) throw new Error(`the block has no room for ${Math.round(size / 250000)} MB of samples`);
+    if (at % 4 !== 0 || at + size * 4 > block.memory.buffer.byteLength) throw new Error(`\`samples\` gives ${at}, where they cannot be`);
+    const floats = new Float32Array(block.memory.buffer, at, size);
+    const whole = new Uint32Array(block.memory.buffer, at, size);
+    let next = HEAD * recordings.length;
+    recordings.forEach(({ sides, rate, freq, velocity, loops }, index) => {
+      const { length } = sides[0];
+      // Both sides of a mono sound are in one place.
+      whole.set([at + next * 4, at + (next + (sides.length - 1) * length) * 4, length], index * HEAD);
+      floats.set([rate, freq, velocity, ...loops], index * HEAD + 3);
+      for (const side of sides) {
+        floats.set(side, next);
+        next += length;
+      }
+    });
+  }
+  return block.prepare(rate) >>> 0;
 }
 
 /** Gives each note the voice that has been free for longest, or takes the one that ends first. */
-function player(context, node, voices, settings) {
+function player(context, node, { params, voice, voices, named, check, settings }) {
   const free = Array(voices).fill(-Infinity);
-  const set = (name, value, start) => {
-    const param = node.parameters.get(name);
-    if (!param) throw new Error(`no setting ${name}`);
+  let count = 0;
+  const set = (param, value, start) => {
     if (typeof value === "number") return param.setValueAtTime(value, start);
     param.setValueAtTime(value[0][1], start);
     for (const [seconds, to] of value) param.linearRampToValueAtTime(to, start + seconds);
   };
-  // What notes have set, which goes back once a note does not set it.
+  // What notes have set of the whole block, which goes back once a note does not set it.
   const own = new Set();
-  return ({ at = context.currentTime, length = 0.2, freq, velocity = 0.8, ...more }) => {
-    const voice = free.indexOf(Math.min(...free)) + 1;
-    const param = (name) => node.parameters.get(`${name}${voice}`);
-    let start = Math.max(at, context.currentTime);
-    if (free[voice - 1] >= start) {
-      // A voice needs a sample of rest to hear that the next note is a new one.
-      param("gate").cancelScheduledValues(start).setValueAtTime(0, start);
-      start += 2 / context.sampleRate;
+  return ({ at = context.currentTime, length = 0.2, ...more } = {}) => {
+    check(more);
+    const start = Math.max(at, context.currentTime);
+    const number = free.indexOf(Math.min(...free)) + 1;
+    free[number - 1] = start + length;
+    for (const { name, defaultValue } of voice) {
+      const param = node.parameters.get(named(name, number)).cancelScheduledValues(start);
+      if (name === "onset") param.setValueAtTime(++count, start);
+      else if (name === "gate") param.setValueAtTime(1, start).setValueAtTime(0, start + length);
+      else set(param, more[name] ?? settings[name] ?? defaultValue, start);
     }
-    param("freq").cancelScheduledValues(start);
-    param("velocity").cancelScheduledValues(start);
-    set(`freq${voice}`, freq, start);
-    set(`velocity${voice}`, velocity, start);
-    for (const name of new Set([...own, ...Object.keys(more)])) {
-      const setting = node.parameters.get(name);
-      setting?.cancelAndHoldAtTime?.(start) ?? setting?.cancelScheduledValues(start);
-      set(name, more[name] ?? settings[name] ?? setting.defaultValue, start);
-      own.add(name);
+    for (const { name, defaultValue } of params) {
+      if (name in more) own.add(name);
+      if (!own.has(name)) continue;
+      const param = node.parameters.get(name);
+      param.cancelAndHoldAtTime?.(start) ?? param.cancelScheduledValues(start);
+      set(param, more[name] ?? settings[name] ?? defaultValue, start);
     }
-    param("gate").setValueAtTime(1, start).setValueAtTime(0, start + length);
-    free[voice - 1] = start + length;
   };
 }
 
-function parse(exports) {
-  const bytes = new Uint8Array(exports.memory.buffer, exports.describe());
-  const lines = new TextDecoder().decode(bytes.slice(0, bytes.indexOf(0))).split("\n");
-  const after = (word) => lines.filter((line) => line.startsWith(`${word} `)).map((line) => line.slice(word.length + 1));
-  const params = after("param").map((line) => {
-    const [name, defaultValue, minValue, maxValue, unit, ...about] = line.split(" ");
-    return {
-      name,
-      defaultValue: Number(defaultValue),
-      minValue: Number(minValue),
-      maxValue: Number(maxValue),
-      unit,
-      about: about.join(" "),
+/** The text a block says of itself. */
+function describe(exports) {
+  // First this, as it can grow the memory, which leaves the old buffer empty.
+  const at = exports.describe() >>> 0;
+  const bytes = new Uint8Array(exports.memory.buffer, at);
+  const end = bytes.indexOf(0);
+  if (end < 0) throw new Error("the description of the block has no end");
+  return new TextDecoder().decode(bytes.slice(0, end));
+}
+
+/** `params` are of the whole block and `voice` those of each voice. `sdk/block.h` has the format. */
+function parse(text) {
+  // The first output is the sound that every block makes. `values` is how many floats one has.
+  const outputs = [{ name: "output", about: "", values: 2 * FRAMES }];
+  const found = { about: "", outputs, inputs: 0, samples: "", voices: 0, params: [], voice: [], step: FRAMES, starts: {} };
+  for (const line of text.split("\n")) {
+    const [word, ...rest] = line.split(" ");
+    const fail = (reason) => {
+      throw new Error(`${reason}, in the description of the block: ${line}`);
     };
-  });
-  // Their rows come after those of the settings, so here they are settings too.
-  const voices = Number(after("voices")[0] ?? 0);
-  for (let voice = 1; voice <= voices; voice++) {
-    params.push(
-      { name: `gate${voice}`, defaultValue: 0, minValue: 0, maxValue: 1 },
-      { name: `freq${voice}`, defaultValue: 440, minValue: 5, maxValue: 20000 },
-      { name: `velocity${voice}`, defaultValue: 0, minValue: 0, maxValue: 1 },
-    );
+    const number = (text) => (text && Number.isFinite(Number(text)) ? Number(text) : fail(`"${text}" is not a number`));
+    const checked = (rate) => (rate === "a-rate" || rate === "k-rate" ? rate : fail("the rate is a-rate or k-rate"));
+    if (word === "about") found.about = rest.join(" ");
+    if (word === "inputs") found.inputs = number(rest[0]);
+    if (word === "samples") found.samples = rest.join(" ") || fail("it does not say what they are");
+    if (word === "voices") found.voices = found.voices ? fail("it has voices already") : number(rest[0]);
+    if (word === "output" || word === "control") {
+      const [name, ...more] = rest;
+      if (!name) fail("it has no name");
+      if (outputs.some((output) => output.name === name)) fail(`it has an output "${name}" already`);
+      if (word === "output") outputs.push({ name, about: more.join(" "), values: 2 * FRAMES });
+      else {
+        const [rate, minValue, maxValue, unit, ...about] = more;
+        const control = { minValue: number(minValue), maxValue: number(maxValue), unit };
+        outputs.push({ name, about: about.join(" "), values: checked(rate) === "a-rate" ? FRAMES : 1, control });
+      }
+    }
+    if (word === "param") {
+      const [name, automationRate, defaultValue, minValue, maxValue, unit, ...about] = rest;
+      (found.voices ? found.voice : found.params).push({
+        name,
+        automationRate: checked(automationRate),
+        defaultValue: number(defaultValue),
+        minValue: number(minValue),
+        maxValue: number(maxValue),
+        unit,
+        about: about.join(" "),
+      });
+    }
+    if (word === "step") {
+      found.step = number(rest[0]);
+      if (!(found.step >= 1 && FRAMES % found.step === 0)) fail("a step is a power of 2, from 1 to 64");
+    }
+    if (word === "start") {
+      const [settings] = rest.join(" ").split(": ", 1);
+      const [name, ...pairs] = settings.split(" ");
+      found.starts[name] = Object.fromEntries(pairs.map((pair) => pair.split("=")).map(([name, value]) => [name, number(value)]));
+    }
+    // Any other word is from a later version of the contract. No such line changes where anything is.
   }
-  return { inputs: Number(after("inputs")[0] ?? 0), voices, params };
+  if (!found.about) throw new Error("the description of the block has no `about`");
+  return found;
 }
 
 // Runs on the audio thread, so it sees nothing of this file.
-function worklet({ name, inputs, params, quiet }) {
-  const FRAMES = 128;
+function worklet({ name, loads, bytes, outputs, inputs, rows, size, step, part, spare, waits, FRAMES, quiet }, start) {
+  const module = new WebAssembly.Module(Uint8Array.from(bytes, (byte) => byte.charCodeAt(0)));
+  let recordings;
+  const begin = () => {
+    const block = new WebAssembly.Instance(module).exports;
+    return { block, at: start(block, recordings, sampleRate) };
+  };
+  // Copies that are as they started. Nothing is compiled or made while notes play, unless these run out.
+  const idle = [];
+  const leave = (copy) => copy.block.reset?.() && idle.push(copy);
+  const fill = () => {
+    if (spare > 0) idle.push(begin());
+    // More only help if they can go back to their start.
+    const again = idle[0]?.block.reset?.();
+    while (again && idle.length < spare) idle.push(begin());
+  };
+  if (!waits) fill();
+  else {
+    registerProcessor(
+      loads,
+      class extends AudioWorkletProcessor {
+        constructor({ processorOptions }) {
+          super();
+          recordings = processorOptions.recordings;
+          fill();
+        }
+        process() {
+          return false;
+        }
+      },
+    );
+  }
+
   registerProcessor(
     name,
     class extends AudioWorkletProcessor {
-      static parameterDescriptors = params.map(({ name, defaultValue, minValue, maxValue }) => ({
-        name,
-        defaultValue,
-        minValue,
-        maxValue,
-        automationRate: "a-rate",
-      }));
+      static parameterDescriptors = rows;
 
-      constructor({ processorOptions: { wasm, once, sounds } }) {
+      constructor({ processorOptions: { from, until } }) {
         super();
-        this.block = new WebAssembly.Instance(new WebAssembly.Module(wasm)).exports;
-        this.at = this.block.prepare(sampleRate);
-        this.once = once;
-        this.sounds = new Map(sounds);
-        this.frame = 0;
-        this.played = false;
+        this.from = from;
+        // By then all up to `until` has gone into the block.
+        this.until = until + (part < step ? step / sampleRate : 0);
         this.silent = 0;
+        // How much of a step has gone in, where a quantum is not a whole number of them.
+        this.filled = 0;
+        this.called = false;
+        // How much is still to be read of what the block made up to where it said it is over.
+        this.left = Infinity;
+        this.ended = false;
       }
 
-      process(connected, [output], values) {
-        const rows = this.view();
+      process(connected, made, settings) {
+        const quantum = made[0][0].length;
+        if (this.ended) return false;
+        // Half a sample less, as times are rounded.
+        if (currentTime + (quantum - 0.5) / sampleRate <= this.from) return true;
+        this.copy ??= idle.pop() ?? begin();
+        let heard = false;
+        for (let start = 0, count; start < quantum; start += count) {
+          count = part < step ? part : Math.min(FRAMES, quantum - start);
+          this.write(connected, settings, start, count);
+          this.filled += count;
+          if (part === step || this.filled === step) {
+            const { block } = this.copy;
+            const goes = this.filled === FRAMES ? block.process() : block.process_frames(this.filled);
+            this.left = goes ? Infinity : Math.min(this.filled, currentTime < this.until ? Infinity : this.left);
+            this.filled = 0;
+            this.called = true;
+          }
+          // The start of the row, or if it has to wait, what comes after that which was read last.
+          if (this.called && this.read(made, start, count, this.filled)) heard = true;
+          this.left -= count;
+        }
+        this.silent = heard || currentTime < this.until ? 0 : this.silent + quantum / sampleRate;
+        // Once the block says so, or if it never does, once it is silent for long.
+        if (currentTime < this.until || (this.left > 0 && this.silent <= 4.1)) return true;
+        if (inputs === 0) {
+          this.ended = true;
+          leave(this.copy);
+          this.copy = undefined;
+        }
+        return false;
+      }
+
+      /** Gives the block its next samples. */
+      write(connected, settings, start, count) {
+        const memory = this.view();
+        let at = outputs.reduce((sum, { values }) => sum + values, 0) + this.filled;
         for (let input = 0; input < inputs; input++) {
-          const own = this.sounds.get(input);
           for (let side = 0; side < 2; side++) {
-            const start = (input * 2 + side) * FRAMES;
-            const sound = own
-              ? own[side].subarray(this.frame, this.frame + FRAMES)
-              : (connected[input][side] ?? connected[input][0]);
-            rows.fill(0, start, start + FRAMES);
-            if (sound) rows.set(sound, start);
+            const sound = (connected[input][side] ?? connected[input][0])?.subarray(start, start + count);
+            memory.fill(0, at, at + count);
+            if (sound) memory.set(sound, at);
+            at += FRAMES;
           }
         }
-        this.frame += FRAMES;
-        let row = (inputs * 2 + 2) * FRAMES;
-        for (const { name } of params) {
-          const value = values[name];
-          if (value.length === 1) rows.fill(value[0], row, row + FRAMES);
-          else rows.set(value, row);
-          row += FRAMES;
+        for (const { name, values } of rows) {
+          const setting = settings[name];
+          if (values === 1) {
+            // One per call, so that of its first sample.
+            if (this.filled === 0) memory[at] = setting[0];
+          } else if (setting.length === 1) memory.fill(setting[0], at, at + count);
+          else memory.set(setting.subarray(start, start + count), at);
+          at += values;
         }
-        this.block.process();
-        const made = inputs * 2 * FRAMES;
-        output[0].set(this.view().subarray(made, made + FRAMES));
-        output[1].set(this.view().subarray(made + FRAMES, made + 2 * FRAMES));
-        return !this.once || !this.over(output, values.gate);
       }
 
-      /** The rows of the block. One that grows its memory leaves the old view empty. */
+      /** Takes what the block made, from `place` in its rows. Gives whether any sound in it is heard. */
+      read(made, start, count, place) {
+        const memory = this.view();
+        let heard = false;
+        let at = 0;
+        outputs.forEach(({ values, control }, index) => {
+          made[index].forEach((channel, side) => {
+            const row = at + side * FRAMES + place;
+            for (let i = 0; i < count; i++) {
+              const x = memory[values === 1 ? at : row + i];
+              if (!Number.isFinite(x)) throw new Error("the block gives a value that is not a number");
+              channel[start + i] = control ? Math.min(control.maxValue, Math.max(control.minValue, x)) : x;
+              if (!control && Math.abs(x) > quiet) heard = true;
+            }
+          });
+          at += values;
+        });
+        return heard;
+      }
+
+      /** The memory it shares. A block that grows its memory leaves the old view empty. */
       view() {
-        const { buffer } = this.block.memory;
-        if (this.rows?.buffer !== buffer) {
-          this.rows = new Float32Array(buffer, this.at, (inputs * 2 + 2 + params.length) * FRAMES);
-        }
-        return this.rows;
-      }
-
-      over(output, gate) {
-        const held = gate.some((value) => value > 0);
-        this.played ||= held;
-        const heard = held || output.some((side) => side.some((x) => Math.abs(x) > quiet));
-        this.silent = heard ? 0 : this.silent + FRAMES / sampleRate;
-        return this.played && this.silent > 0.25;
+        const { block, at } = this.copy;
+        if (this.shared?.buffer !== block.memory.buffer) this.shared = new Float32Array(block.memory.buffer, at, size);
+        return this.shared;
       }
     },
   );

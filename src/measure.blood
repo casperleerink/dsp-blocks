@@ -1,0 +1,345 @@
+/// What an agent hears with: loudness, balance and a picture of a sound.
+namespace measure
+
+pub fn db(amplitude: f32) -> f32 { 20.0 * amplitude.max(1e-10).log10() }
+
+pub fn fixed(x: f32, decimals: u64) -> str { std.text.fmt_f32_fixed_ties_even(x, decimals) }
+
+/// As few digits as say it.
+pub fn short(x: f32) -> str { std.text.strip_suffix("$x", ".0") ?? "$x" }
+
+/// A whole number with its sign.
+pub fn signed(x: f32) -> str { if fixed(x, 0).starts_with("-") { fixed(x, 0) } else { "+${fixed(x, 0)}" } }
+
+struct Band { name: str, low: f32, high: f32 }
+
+const BANDS: [Band; 7] = [
+    Band { name: "sub", low: 20.0, high: 60.0 },
+    Band { name: "bass", low: 60.0, high: 200.0 },
+    Band { name: "low-mid", low: 200.0, high: 500.0 },
+    Band { name: "mid", low: 500.0, high: 2000.0 },
+    Band { name: "high-mid", low: 2000.0, high: 5000.0 },
+    Band { name: "high", low: 5000.0, high: 10000.0 },
+    Band { name: "air", low: 10000.0, high: 20000.0 },
+]
+const SIZE: u64 = 4096
+
+/// The integrated loudness of ITU-R BS.1770, in LUFS. `None` for silence, or under 0.4 s.
+fn loudness(sound: sound.Sound) -> Option<f64> {
+    let (left, right) = (weigh(sound.sides[0], sound.rate), weigh(sound.sides[1], sound.rate))
+    let (part, hop) = ((sound.rate.to_f64() * 0.4).to_u64(), (sound.rate.to_f64() * 0.1).to_u64())
+    let energies = Vec.from_fn((sound.len() + hop).saturating_sub(part) / hop) { i =>
+        let to = std.num.min(i * hop + part, left.len())
+        (energy(left[i * hop..to]) + energy(right[i * hop..to])) / part.to_f64()
+    }
+    let .Some(first) = over(energies, -70.0) else { return .None }
+    over(energies, first - 10.0)
+}
+
+fn energy(samples: [f64]) -> f64 {
+    let sum = 0.0f64
+    for x in samples { sum += x * x }
+    sum
+}
+
+/// The level of all parts that are louder than `gate`.
+fn over(energies: Vec<f64>, gate: f64) -> Option<f64> {
+    let (sum, count) = (0.0f64, 0u64)
+    for energy in energies {
+        if lufs(energy) > gate {
+            sum += energy
+            count += 1
+        }
+    }
+    if count > 0 { .Some(lufs(sum / count.to_f64())) } else { .None }
+}
+
+fn lufs(energy: f64) -> f64 { -0.691 + 10.0 * energy.max(1e-20).log10() }
+
+/// The K weighting: how loud each frequency seems.
+fn weigh(side: Vec<f32>, rate: u32) -> Vec<f64> {
+    let k = (std.f64.PI * 1681.974450955533 / rate.to_f64()).tan()
+    let (q, high) = (0.7071752369554196f64, std.f64.pow(10.0, 3.999843853973347 / 20.0))
+    let band = high.pow(0.4996667741545416)
+    let shelf = biquad(
+        [high + band * k / q + k * k, 2.0 * (k * k - high), high - band * k / q + k * k],
+        [1.0 + k / q + k * k, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k],
+        side.map({ x => x.to_f64() }),
+    )
+    let k = (std.f64.PI * 38.13547087602444 / rate.to_f64()).tan()
+    let q = 0.5003270373238773f64
+    let scale = 1.0 + k / q + k * k
+    biquad([scale, -2.0 * scale, scale], [scale, 2.0 * (k * k - 1.0), 1.0 - k / q + k * k], shelf)
+}
+
+fn biquad(b: [f64; 3], a: [f64; 3], samples: Vec<f64>) -> Vec<f64> {
+    let (one, two) = (0.0f64, 0.0f64)
+    samples.map { x =>
+        let y = (b[0] * x + one) / a[0]
+        one = b[1] * x - a[1] * y + two
+        two = b[2] * x - a[2] * y
+        y
+    }
+}
+
+/// How loud a sound is in each tenth of a second, as energy.
+fn moments(sound: sound.Sound) -> Vec<f64> {
+    let (left, right) = (weigh(sound.sides[0], sound.rate), weigh(sound.sides[1], sound.rate))
+    let hop = sound.rate.to_u64() / 10
+    Vec.from_fn((left.len() + hop - 1) / hop) { i =>
+        let to = std.num.min((i + 1) * hop, left.len())
+        (energy(left[i * hop..to]) + energy(right[i * hop..to])) / hop.to_f64()
+    }
+}
+
+/// The level of some moments together, in dB.
+fn level(moments: [f64]) -> f64 {
+    let sum = 0.0f64
+    for moment in moments { sum += moment }
+    10.0 * (sum / std.num.max(moments.len, 1).to_f64()).max(1e-12).log10()
+}
+
+/// 4 s, in moments.
+const PART: u64 = 40
+
+/// The level of its loudest part, in dB.
+fn loudest(moments: [f64]) -> f64 {
+    let most = -1e9f64
+    for at in PART..moments.len + 1 { most = most.max(level(moments[at - PART..at])) }
+    most
+}
+
+@derive(Copy)
+struct Change { at: u64, db: f64 }
+
+/// The moment a sound rises the most into its loudest level, and by how many dB.
+fn rise(moments: [f64]) -> Option<Change> {
+    let loudest = loudest(moments)
+    let most: Option<Change> = .None
+    for at in PART..std.num.max(moments.len.saturating_sub(PART), PART) {
+        let (before, after) = (level(moments[at - PART..at]), level(moments[at..at + PART]))
+        // From nothing is a start, not a rise.
+        if after > loudest - 3.0 && before > loudest - 40.0 { most = larger(most, Change { at, db: after - before }) }
+    }
+    most
+}
+
+/// Where it falls the fastest and nothing louder follows, and by how many dB in a second.
+fn fall(moments: [f64]) -> Option<Change> {
+    let loud = loudest(moments) - 25.0
+    let most: Option<Change> = .None
+    for at in 10..std.num.max(moments.len.saturating_sub(PART), 10) {
+        let before = level(moments[at - 10..at])
+        if before <= loud || loudest(moments[at + 5..std.num.min(at + 65, moments.len)]) >= before - 1.0 { continue }
+        let db = level(moments[at - 5..at]) - level(moments[at + 5..at + 10])
+        most = larger(most, Change { at, db: db.min(40.0) })
+    }
+    most
+}
+
+fn larger(most: Option<Change>, next: Change) -> Option<Change> {
+    if most is .Some(most) { if most.db > next.db { return .Some(most) } }
+    .Some(next)
+}
+
+/// How many parts of a mix are left out before its big moment. A rise needs room.
+pub fn arrangement(whole: sound.Sound, parts: Vec<sound.Sound>) -> str {
+    let whole = moments(whole)
+    let parts = parts.map { part => moments(part) }
+    let .Some(rise) = rise(whole) else { return "" }
+    let time = fixed(rise.at.to_f32() / 10.0, 1)
+    let (before, after) = (playing(whole, parts, rise.at - PART), playing(whole, parts, rise.at))
+    "  biggest rise ${signed(rise.db.to_f32())} dB at $time s: $before of ${parts.len()} parts play before it, $after after\n"
+}
+
+/// How many of the parts are heard from a moment on.
+fn playing(whole: Vec<f64>, parts: Vec<Vec<f64>>, from: u64) -> u64 {
+    let quiet = level(whole[from..std.num.min(from + PART, whole.len())]) - 25.0
+    parts.count { part => level(part[std.num.min(from, part.len())..std.num.min(from + PART, part.len())]) > quiet }
+}
+
+/// The power of each frequency, of `columns` moments spread over a sound.
+fn spectra(sound: sound.Sound, columns: u64) -> Vec<Vec<f32>> {
+    let fft = block.Fft.new(SIZE)
+    let spectrum = block.Spectrum.new(SIZE / 2 + 1)
+    let window = Vec.from_fn(SIZE) { i => 0.5 - 0.5 * (std.f32.TAU * i.to_f32() / SIZE.to_f32()).cos() }
+    let time = Vec.filled(SIZE, 0.0f32)
+    // A sine of 1 is a power of 1.
+    let scale = 8.0 / (SIZE * SIZE).to_f32()
+    let spectra: Vec<Vec<f32>> = []
+    for column in 0..columns {
+        let centre = ((column.to_f64() + 0.5) / columns.to_f64() * sound.len().to_f64()).to_u64()
+        let powers = Vec.filled(SIZE / 2 + 1, 0.0f32)
+        for side in sound.sides {
+            for i in 0..SIZE {
+                let at = centre + i
+                time[i] = if at >= SIZE / 2 && at - SIZE / 2 < side.len() { side[at - SIZE / 2] * window[i] } else { 0.0 }
+            }
+            fft.forward(time, [], mut spectrum)
+            for bin in 0..powers.len() {
+                powers[bin] += (spectrum.re[bin] * spectrum.re[bin] + spectrum.im[bin] * spectrum.im[bin]) * scale
+            }
+        }
+        spectra.push(powers)
+    }
+    spectra
+}
+
+const PARTS: u64 = 16
+
+pub fn report(name: str, sound: sound.Sound) -> str {
+    let loudness = if loudness(sound) is .Some(lufs) { "${fixed(lufs.to_f32(), 1)} LUFS" } else { "silent or too short" }
+    let clipped = sound.sides[0].count({ x => x.abs() > 1.0 }) + sound.sides[1].count({ x => x.abs() > 1.0 })
+    let clips = if clipped > 0 { ", $clipped SAMPLES OVER 0 dB: it clips" } else { "" }
+    let peak = sound.peak()
+    let text = "$name: ${fixed(sound.seconds(), 2)} s, ${sound.rate} Hz\n  loudness $loudness, peak ${fixed(db(peak), 1)} dB$clips\n"
+    if peak < 1e-4 { return "$text  SILENT: nothing in it can be heard\n" }
+
+    let spectra = spectra(sound, std.num.clamp(sound.len() / (SIZE / 2), 1, 4000))
+    let total = power(spectra, 20.0, 20000.0, sound.rate).max(1e-20)
+    text.push("  balance, dB of the whole:")
+    for band in BANDS {
+        let share = power(spectra, band.low, band.high, sound.rate) / total
+        text.push(" ${band.name} ${fixed(10.0 * share.max(1e-10).log10(), 0)}")
+    }
+
+    let (middle, side) = (0.0f64, 0.0f64)
+    for i in 0..sound.len() {
+        let (left, right) = (sound.sides[0][i], sound.sides[1][i])
+        middle += (left + right).to_f64() * (left + right).to_f64()
+        side += (left - right).to_f64() * (left - right).to_f64()
+    }
+    let width = if side < middle * 1e-8 { "mono" } else { "sides ${fixed((10.0 * (side / middle.max(1e-20)).log10()).to_f32(), 0)} dB of the middle" }
+    text.push("\n  stereo: $width\n  level over time, dB:")
+    for part in 0..PARTS {
+        let (from, to) = (sound.len() * part / PARTS, sound.len() * (part + 1) / PARTS)
+        let energy = (block.dot(sound.sides[0][from..to], sound.sides[0][from..to]) + block.dot(sound.sides[1][from..to], sound.sides[1][from..to]))
+        let rms = (energy / (std.num.max(to - from, 1) * 2).to_f32()).sqrt()
+        text.push(if rms < 1e-4 { " -" } else { " ${fixed(db(rms), 0)}" })
+    }
+    let start = 0u64
+    while sound.sides[0][start].abs().max(sound.sides[1][start].abs()) <= 1e-3 && start + 1 < sound.len() { start += 1 }
+    let rate = sound.rate.to_f32()
+    text.push("\n  heard from ${fixed(start.to_f32() / rate, 3)} s to ${fixed(sound.end(1e-3).to_f32() / rate, 3)} s\n")
+    let moments = moments(sound)
+    if rise(moments) is .Some(rise) {
+        text.push("  biggest rise ${signed(rise.db.to_f32())} dB at ${fixed(rise.at.to_f32() / 10.0, 1)} s\n")
+    }
+    if fall(moments) is .Some(fall) {
+        text.push("  fastest fall ${fixed(-fall.db.to_f32(), 0)} dB in a second at ${fixed(fall.at.to_f32() / 10.0, 1)} s\n")
+    }
+    text
+}
+
+/// How much there is between two frequencies, over all of a sound.
+fn power(spectra: Vec<Vec<f32>>, low: f32, high: f32, rate: u32) -> f32 {
+    let sum = 0.0f32
+    for powers in spectra { for bin in bin(low, rate)..bin(high, rate) { sum += powers[bin] } }
+    sum
+}
+
+fn bin(hz: f32, rate: u32) -> u64 { std.num.clamp((hz * SIZE.to_f32() / rate.to_f32()).round().to_u64(), 1, SIZE / 2) }
+
+const WIDTH: u64 = 1400
+const WAVE: u64 = 120
+const PICTURE: u64 = 560
+const LOWEST: f32 = 30.0
+const LINE: [f32; 3] = [150.0, 150.0, 150.0]
+
+/// A picture of `WIDTH` with the waveform over the spectrogram.
+struct Picture { pixels: Vec<u8> }
+
+fn Picture.set(mut own: Picture, x: u64, y: u64, colour: [f32; 3]) {
+    for part in 0..3 { own.pixels[(y * WIDTH + x) * 4 + part] = colour[part].to_u8() }
+}
+
+/// Draws the waveform over a spectrogram, and says how to read it.
+pub fn picture(heard: sound.Sound, path: str) -> str needs { std.sys.Fs } fails { compile.Failed } {
+    let height = WAVE + PICTURE
+    let picture = Picture { pixels: Vec.filled(WIDTH * height * 4, 255) }
+    let highest = (heard.rate.to_f32() / 2.0).min(20000.0)
+    let deep = (LOWEST / highest).ln()
+    let spectra = spectra(heard, WIDTH)
+    let line_every = 600.0f32
+    for every in [60.0f32, 10.0, 5.0, 1.0, 0.5, 0.1, 0.05, 0.01] { if heard.seconds() / every <= 24.0 { line_every = every } }
+    for x in 0..WIDTH {
+        let from = std.num.min(heard.len() * x / WIDTH, heard.len())
+        let to = std.num.min(std.num.max(heard.len() * (x + 1) / WIDTH, from + 1), heard.len())
+        let peak = sound.peak(heard.sides[0][from..to]).max(sound.peak(heard.sides[1][from..to]))
+        let tall = (peak.min(1.0) * (WAVE / 2 - 2).to_f32()).to_u64()
+        for y in 0..WAVE {
+            let inside = y + tall >= WAVE / 2 && y <= WAVE / 2 + tall
+            picture.set(x, y, if !inside { [0.0; 3] } else if peak > 1.0 { [255.0, 70.0, 70.0] } else { [110.0, 190.0, 255.0] })
+        }
+        for y in 0..PICTURE {
+            let scale = highest * SIZE.to_f32() / heard.rate.to_f32()
+            let low = scale * (deep * (y + 1).to_f32() / PICTURE.to_f32()).exp()
+            let high = scale * (deep * y.to_f32() / PICTURE.to_f32()).exp()
+            picture.set(x, WAVE + y, heat((10.0 * between(spectra[x], low, high).max(1e-12).log10() + 90.0) / 80.0))
+        }
+        let lines = x.to_f32() / WIDTH.to_f32() * heard.seconds() / line_every
+        let before = (x.to_f32() - 1.0) / WIDTH.to_f32() * heard.seconds() / line_every
+        if x > 0 && lines.to_u64() != before.to_u64() { for dot in 0..height / 4 { picture.set(x, dot * 4, LINE) } }
+    }
+    for hz in [100.0f32, 1000.0, 10000.0] {
+        if hz >= highest { continue }
+        let y = (PICTURE.to_f32() * (hz / highest).ln() / deep).to_u64()
+        for dot in 0..WIDTH / 4 { picture.set(dot * 4, WAVE + y, LINE) }
+    }
+    let png = image.png_encode(image.Image { w: WIDTH.to_u32(), h: height.to_u32(), pixels: picture.pixels }) catch {
+        _ => fail compile.Failed { reason: "$path: it is no picture" }
+    }
+    std.sys.Fs.write(path, png) catch { e => fail compile.Failed { reason: "$e" } }
+    "$path: waveform on top (red clips), spectrogram below. A dotted line every ${short(line_every)} s, and at 100 Hz, 1 kHz and 10 kHz from the bottom up; brighter is louder, over 80 dB"
+}
+
+/// The power between two places among the bins. Low rows are narrower than a bin, so they read
+/// between two; high rows cover several.
+fn between(powers: Vec<f32>, low: f32, high: f32) -> f32 {
+    if high - low < 1.0 {
+        let whole = std.num.min(low.to_u64(), powers.len() - 2)
+        return block.mix(powers[whole], powers[whole + 1], low - whole.to_f32())
+    }
+    let end = std.num.min(high.to_u64() + 1, powers.len())
+    sound.peak(powers[std.num.min(low.to_u64(), end - 1)..end])
+}
+
+/// Black, purple, orange, pale yellow.
+const HEAT: [[f32; 3]; 5] = [
+    [0.0, 0.0, 8.0],
+    [70.0, 15.0, 110.0],
+    [190.0, 50.0, 85.0],
+    [250.0, 150.0, 30.0],
+    [255.0, 250.0, 190.0],
+]
+
+fn heat(level: f32) -> [f32; 3] {
+    let at = level.clamp(0.0, 1.0) * 4.0
+    let whole = std.num.min(at.to_u64(), 3)
+    let colour = [0.0f32; 3]
+    for part in 0..3 { colour[part] = block.mix(HEAT[whole][part], HEAT[whole + 1][part], at - whole.to_f32()) }
+    colour
+}
+
+/// Seconds of a tone at each level.
+priv fn tone(levels: [(f32, f32)]) -> sound.Sound {
+    let side: Vec<f32> = []
+    for (seconds, level) in levels {
+        for _ in 0..(seconds * 48000.0).to_u64() { side.push(level * (side.len().to_f32() * 0.05).sin()) }
+    }
+    sound.Sound { rate: 48000, sides: [side.clone(), side] }
+}
+
+test "a rise and a cut are found, but not a fade in or a hole before something big" {
+    let song = tone([(5.0, 0.002), (10.0, 0.1), (2.0, 0.001), (8.0, 0.4), (6.0, 0.02)])
+    let moments = moments(song)
+    let .Some(rise) = rise(moments) else { assert false }
+    assert rise.at == 170
+    assert rise.db > 14.0 && rise.db < 16.0
+    let .Some(fall) = fall(moments) else { assert false }
+    assert fall.at >= 248 && fall.at <= 252
+    assert fall.db > 25.0 && fall.db < 27.0
+
+    let text = arrangement(song, [tone([(31.0, 0.05)]), tone([(17.0, 0.0), (8.0, 0.4)])])
+    assert text.contains("1 of 2 parts play before it, 2 after")
+}

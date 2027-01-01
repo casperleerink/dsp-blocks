@@ -1,0 +1,47 @@
+/// Reads the recordings that a block plays.
+namespace samples
+
+const LIST: str = r#"samples are a sound, or a JSON list such as [{"file": "low.wav", "note": "C2", "velocity": 0.5, "loop": [0.8, 2.1]}]"#
+
+/// One sound, or a JSON file with a list of them, each at its path from there.
+pub fn read(path: str) -> Vec<host.Sample> needs { std.sys.Fs } fails { compile.Failed } {
+    if !path.ends_with(".json") { return [host.Sample { sound: sound.Sound.read(path)? }] }
+    let bytes = std.sys.Fs.read(path) catch { e => fail compile.Failed { reason: "$e" } }
+    let text = std.text.from_utf8_lossy(bytes)
+    let list = std.json.Value.parse(text) catch { e => fail compile.Failed { reason: "$path: ${e.format_in(bytes)}" } }
+    let .List { items } = list else { fail compile.Failed { reason: "$path: $LIST" } }
+    let folder = std.path.parent(path) ?? ""
+    let samples: Vec<host.Sample> = []
+    for i in 0..items.len() {
+        samples.push(one(items[i], folder) catch { e => fail e.at("$path: sample ${i + 1}") })
+    }
+    samples
+}
+
+fn one(json: std.json.Value, folder: str) -> host.Sample needs { std.sys.Fs } fails { compile.Failed } {
+    let .Object { keys, values } = json else { fail compile.Failed { reason: LIST.clone() } }
+    let file = (json.get("file") ?? std.json.Value.Null).as_str() ?? fail compile.Failed { reason: "its `file` is not a path" }
+    let sample = host.Sample { sound: sound.Sound.read(std.path.join(folder, file))? }
+    for i in 0..keys.len() {
+        let value = values[i]
+        match keys[i] {
+            "file" => {},
+            "note" => { sample.freq = render.frequency(value)? },
+            "freq" => { sample.freq = number(value, "freq")? },
+            "velocity" => { sample.velocity = number(value, "velocity")? },
+            "loop" => {
+                if value.len() != 2 { fail compile.Failed { reason: "its `loop` is [start, end] in seconds" } }
+                for end in 0..2 {
+                    let seconds = number(value.at(end) ?? std.json.Value.Null, "loop")?
+                    sample.loops[end] = seconds * sample.sound.rate.to_f32()
+                }
+            },
+            name => fail compile.Failed { reason: "it has no `$name`. It has: file, note, freq, velocity, loop" },
+        }
+    }
+    sample
+}
+
+fn number(json: std.json.Value, name: str) -> f32 fails { compile.Failed } {
+    (json.as_f64() ?? fail compile.Failed { reason: "its `$name` is not a number" }).to_f32()
+}

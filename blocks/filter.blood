@@ -1,0 +1,103 @@
+namespace filter
+
+/// Takes away what is above or below a point, and moves it while the sound plays. As the ladder of
+/// an old analog synth, which warms what goes through it, or clean.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    pub input: [[f32; 128]; 2]
+    /// Where it starts to cut, by 24 dB per octave. Sweep it: 0:200,4:3000
+    @block.Rows(default: "1000", min: "20", max: "20000", unit: "Hz")
+    pub cutoff: [f32; 128]
+    /// A peak at the cutoff: 0.5 is a voice of its own, and from 0.95 the ladder sings by itself
+    @block.Rows(default: "0.2", min: "0", max: "1", unit: "ratio")
+    pub resonance: [f32; 128]
+    /// 0 keeps the lows, 1 a band, 2 the highs
+    @block.Rows(default: "0", min: "0", max: "2", unit: "kind")
+    pub kind: [f32; 128]
+    /// 1 the ladder, 0 clean: only cuts and adds nothing
+    @block.Rows(default: "1", min: "0", max: "1", unit: "on")
+    pub analog: [f32; 128]
+    /// How hard the ladder is pushed, at about the same loudness: 6 is warm, 12 growls, 24 tears
+    @block.Rows(default: "0", min: "-12", max: "36", unit: "dB")
+    pub drive: [f32; 128]
+    @block.Rows(step: "8")
+    pub frames: u32
+}
+
+/// How often the settings are read.
+const STEP: u64 = 8
+
+pub struct Block { rate: f32, chance: block.Noise, sides: [Side; 2], rest: block.Rest = block.Rest.new() }
+
+struct Side {
+    late: block.Delay
+    clean: [block.Filter; 2] = [block.Filter.new(); 2]
+    ladder: block.Ladder = block.Ladder.new()
+    oversampled: block.Oversampled
+    /// In cents. No two of the old filters agreed, and none stood still.
+    off: f32
+    drift: f32 = 0.0
+    drifts_to: f32 = 0.0
+}
+
+fn Side.new(rate: f32, off: f32) -> Side {
+    Side { late: block.Delay.new(block.LATE.to_f32() / rate, rate), oversampled: block.Oversampled.new(), off }
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block {
+        let chance = block.Noise.new(5)
+        let sides = [Side.new(rate, 12.0 * chance.next()), Side.new(rate, 12.0 * chance.next())]
+        Block { rate, chance, sides }
+    }
+
+    fn latency(own: Block) -> u32 { block.LATE.to_u32() }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        let seldom = 0.002 * rows.frames.to_f32() / block.FRAMES.to_f32()
+        for side in 0..2 {
+            if own.chance.next() > 1.0 - seldom { own.sides[side].drifts_to = 18.0 * own.chance.next() }
+            for step in 0..rows.frames.to_u64() / STEP { own.sides[side].filter(rows, side, step * STEP, own.rate, mut output[side]) }
+        }
+        own.rest.sounds_in([rows.input, output], rows.frames, block.LATE)
+    }
+}
+
+fn Side.filter(mut own: Side, rows: Rows, side: u64, start: u64, rate: f32, mut output: [f32; 128]) {
+    let drifts = block.glide(1.8, rate / STEP.to_f32())
+    own.drift += drifts * (own.drifts_to - own.drift)
+    let (cutoff, resonance, kind) = (rows.cutoff[start], rows.resonance[start], rows.kind[start])
+    if rows.analog[start] > 0.5 {
+        let hz = cutoff * ((own.off + own.drift) / 1200.0).exp2()
+        let tuning = block.Tuning.new(hz, resonance, block.TIMES.to_f32() * rate)
+        let push = 1.4 * block.gain(rows.drive[start])
+        // Pushing it changes the colour, not how loud a middling sound is.
+        let level = 0.25 / (0.25 * push).tanh()
+        for i in start..start + STEP {
+            own.late.write(rows.input[side][i])
+            output[i] = own.oversampled.next(rows.input[side][i]) { x => level * part(own.ladder.next(push * x, tuning), kind) }
+        }
+        return
+    }
+    let peaks = [28.0f32.pow(resonance), 1.0]
+    let tunings = [block.Tuning.new(cutoff, 1.0 - 1.0 / peaks[0], rate), block.Tuning.new(cutoff, 0.0, rate)]
+    for i in start..start + STEP {
+        own.late.write(rows.input[side][i])
+        // As late as the ladder.
+        let x = own.late.read(block.LATE.to_f32() + 1.0)
+        for n in 0..2 {
+            let out = own.clean[n].next(x, tunings[n])
+            // The rest gives way to half of the peak, as in the ladder.
+            let level = 1.0 / peaks[n].sqrt()
+            let band = out.band * std.f32.sqrt(2.0) / peaks[n]
+            x = part(block.Filtered { low: out.low * level, band, high: out.high * level }, kind)
+        }
+        output[i] = x
+    }
+}
+
+/// What the filter keeps.
+@inline
+fn part(out: block.Filtered, kind: f32) -> f32 {
+    out.low * (1.0 - kind).max(0.0) + out.band * (1.0 - (kind - 1.0).abs()) + out.high * (kind - 1.0).max(0.0)
+}

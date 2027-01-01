@@ -1,0 +1,469 @@
+namespace flute
+
+/// One flute player. Velocity is the breath, so loudness, brightness and pitch together: move it
+/// within a long note to shape it. Notes that touch or overlap are slurred, and a gap of 0.02 s or
+/// more tongues the next one. Quick tunes live from accents, so big steps in velocity, and from
+/// long notes that stop halfway.
+@repr(C) @derive(Copy, block.Rows)
+pub struct Rows {
+    /// The pipe: 0.5 a piccolo, 1 a concert flute, 1.33 an alto, 2 a bass. Below its lowest note it
+    /// only gets duller
+    @block.Rows(default: "1", min: "0.5", max: "4", unit: "ratio")
+    pub size: [f32; 128]
+    /// How much air is heard: 1 a concert player, 4 a breathy one close by
+    @block.Rows(default: "1", min: "0", max: "6", unit: "ratio")
+    pub breath: [f32; 128]
+    /// 0 for folk and early music, 1 a concert player. Quick notes get none
+    @block.Rows(default: "1", min: "0", max: "2", unit: "ratio")
+    pub vibrato: [f32; 128]
+    /// Who plays: run each flute of a group as another player
+    @block.Rows(default: "1", min: "1", max: "16", unit: "count")
+    pub player: f32
+    pub voices: [block.Voice; 8]
+    @block.Rows(step: "32")
+    pub frames: u32
+}
+
+/// How often what the player does is read. The sound itself moves every sample.
+const STEP: u64 = 32
+const VOICES: u64 = 8
+const OVERTONES: u64 = 12
+
+const LEVEL: f32 = 0.12
+/// Seconds in which a note that is let go starts to fall, and falls, and in which the tongue ends
+/// what is left of it. These and the slurs follow a recorded player, measured note by note.
+const LAG: f32 = 0.025
+const FADE: f32 = 0.022
+const CUT: f32 = 0.012
+
+pub struct Block {
+    rate: f32
+    player: f32
+    chance: block.Noise
+    onsets: [f32; 8] = [0.0; 8]
+    /// Which note each voice holds, counted from the first, or 0.
+    held: [u32; 8] = [0; 8]
+    count: u32 = 0
+    note: u32 = 0
+    voice: u64 = 0
+    /// How long the last note was held, and how long ago that ended.
+    lasted: f32 = 1.0
+    rested: f32 = 1.0
+    lungs: Lungs
+    /// A slur is one tone over into the next.
+    tones: [Tone; 4]
+    tone: u64 = 0
+    air: [block.Filter; 3] = [block.Filter.new(); 3]
+}
+
+/// Starts from silence with this player.
+fn with_player(rate: f32, player: f32, move tones: [Tone; 4]) -> Block {
+    let seed = player.to_u32()
+    let chance = block.Noise.new(seed * 7919)
+    let lungs = Lungs.new(rate, mut chance)
+    for n in 0..4 { tones[n].clear(seed * 4 + n.to_u32()) }
+    Block { rate, player, chance, lungs, tones }
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block { with_player(rate, 1.0, [Tone.new(rate), Tone.new(rate), Tone.new(rate), Tone.new(rate)]) }
+
+    fn reset(mut own: Block) -> bool {
+        own = with_player(own.rate, 1.0, move own.tones)
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        if rows.player.round() != own.player { own = with_player(own.rate, rows.player.round(), move own.tones) }
+        let seconds = STEP.to_f32() / own.rate
+        let highs = block.Tuning.new(1000.0, 0.0, own.rate)
+        let lows = block.Tuning.new(5000.0, 0.0, own.rate)
+        let top = block.Tuning.new(8000.0, 0.0, own.rate)
+        output = [[0.0; 128]; 2]
+        for step in 0..rows.frames.to_u64() / STEP {
+            let start = step * STEP
+            let i = start + STEP - 1
+            own.listen(rows, start)
+            if own.silent() {
+                own.rested += seconds
+                continue
+            }
+            // Quick notes leave no time for a vibrato, and a new phrase starts with it.
+            let long = own.tones[own.tone].age.max(own.lasted)
+            own.lungs.blow(rows.voices[own.voice].velocity[i], rows.vibrato[i], long, seconds, mut own.chance)
+            let (sound, air) = ([0.0f32; 32], [0.0f32; 32])
+            for tone in mut own.tones {
+                if !tone.sounds() { continue }
+                let from = tone.now
+                tone.act(rows.voices[tone.voice].freq[i], rows.size[i], rows.breath[i], own.lungs.now, own.rate)
+                tone.sound(from, mut sound, mut air, own.rate)
+                tone.age += seconds
+                if tone.gone is .Some(gone) { tone.gone = .Some(gone + seconds) }
+                if tone.cut is .Some(cut) { tone.cut = .Some(cut + seconds) }
+            }
+            if own.note == 0 { own.rested += seconds }
+            // Soft air is dull, and little of it is low.
+            let bright = 0.17 + 0.28 * own.lungs.now.breath
+            for n in 0..STEP {
+                let dull = own.air[0].next(air[n], highs).high
+                let dull = own.air[1].next(dull, lows).low
+                let x = LEVEL * (sound[n] + dull + bright * own.air[2].next(air[n], top).high)
+                output[0][start + n] = x
+                output[1][start + n] = x
+            }
+        }
+        !own.silent() || block.heard(output)
+    }
+}
+
+fn Block.silent(own: Block) -> bool {
+    for tone in own.tones { if tone.sounds() { return false } }
+    true
+}
+
+/// Finds the last note that is still held, and starts it or lets it go.
+fn Block.listen(mut own: Block, rows: Rows, start: u64) {
+    let end = start + STEP - 1
+    let (voice, note) = (0u64, 0u32)
+    for n in 0..VOICES {
+        if rows.voices[n].onset[end] != own.onsets[n] {
+            own.onsets[n] = rows.voices[n].onset[end]
+            own.count += 1
+            own.held[n] = own.count
+        }
+        if rows.voices[n].gate[end] < 0.5 { own.held[n] = 0 }
+        if own.held[n] > note {
+            voice = n
+            note = own.held[n]
+        }
+    }
+    if note == own.note { return }
+    let last = own.tone
+    if own.note > 0 {
+        own.lasted = own.tones[last].age
+        own.rested = 0.0
+        own.tones[last].gone = .Some(0.0)
+    }
+    if note > 0 {
+        let velocity = rows.voices[voice].velocity[end]
+        let (from, to) = (own.tones[last].key, key(rows.voices[voice].freq[end] * rows.size[end]))
+        // The same note again needs the tongue.
+        let slur: Option<f32> = if own.rested < 0.005 && (to - from).abs() > 0.5 {
+            let over = if part(from) == part(to) { 0.0f32 } else { 0.006 }
+            .Some(0.009 + 0.0006 * (to - from).abs() + over + 0.005 * low(from.min(to)))
+        } else {
+            .None
+        }
+        own.tones[last].slurs[1] = slur
+        own.tones[last].cut = .Some(0.0)
+        if own.rested > 0.4 { own.lasted = 1.0 }
+        if own.silent() {
+            // The breath is still rising as a phrase starts.
+            own.lungs.breath = [0.45 * velocity; 2]
+            own.lungs.depth = 1.0
+        }
+        own.tone = (last + 1) % 4
+        let fresh = block.smooth(0.0, 1.0, (own.rested - 0.03) / 0.25)
+        own.tones[own.tone].begin(voice, to, slur, from > to, fresh, velocity)
+        own.voice = voice
+    }
+    own.note = note
+}
+
+/// What the player's breath does, whatever the notes are.
+struct Lungs {
+    breath: [f32; 2] = [0.0; 2]
+    depth: f32 = 1.0
+    phase: f32 = 0.0
+    speed: Wander
+    sway: Wander
+    strength: [Wander; 2]
+    pitch: [Wander; 2]
+    /// No two overtones move together.
+    each: [[Wander; 2]; 12]
+    now: Blown = Blown {}
+}
+
+@derive(Copy)
+struct Blown {
+    /// Without the vibrato.
+    calm: f32 = 0.0
+    breath: f32 = 0.0
+    cents: f32 = 0.0
+    each: [f32; 12] = [0.0; 12]
+}
+
+fn Lungs.new(rate: f32, mut chance: block.Noise) -> Lungs {
+    let speed = Wander.new(0.5, rate, mut chance)
+    let sway = Wander.new(1.5, rate, mut chance)
+    let strength = [Wander.new(0.6, rate, mut chance), Wander.new(9.0, rate, mut chance)]
+    let pitch = [Wander.new(1.2, rate, mut chance), Wander.new(14.0, rate, mut chance)]
+    let each = [[speed; 2]; 12]
+    for pair in mut each { pair = [Wander.new(3.0, rate, mut chance), Wander.new(18.0, rate, mut chance)] }
+    Lungs { speed, sway, strength, pitch, each }
+}
+
+fn Lungs.blow(mut own: Lungs, aim: f32, vibrato: f32, long: f32, seconds: f32, mut chance: block.Noise) {
+    let glides = 1.0 - (-seconds / 0.025).exp()
+    own.breath[0] += glides * (aim - own.breath[0])
+    own.breath[1] += glides * (own.breath[0] - own.breath[1])
+    let calm = own.breath[1]
+    let depth = 0.08 + 0.92 * block.smooth(0.0, 1.0, (long - 0.12) / 0.4)
+    own.depth += (1.0 - (-seconds / 0.2).exp()) * (depth - own.depth)
+    own.phase = (own.phase + (4.7 + 1.3 * calm + 0.2 * own.speed.next(mut chance)) * seconds).fract()
+    let wave = vibrato * own.depth * block.sine(own.phase) * (1.0 + 0.18 * own.sway.next(mut chance))
+    let strength = 0.05 * own.strength[0].next(mut chance) + 0.03 * own.strength[1].next(mut chance)
+    let steady = calm * (1.0 + strength)
+    let cents = 30.0 * (steady - 0.65)
+        + 22.0 * (0.15 + 0.85 * calm) * wave
+        + 1.6 * own.pitch[0].next(mut chance)
+        + 1.2 * own.pitch[1].next(mut chance)
+    let much = [0.4f32, 1.2, 1.7, 2.2, 2.6]
+    let each = [0.0f32; 12]
+    for h in 0..OVERTONES {
+        let slow = own.each[h][0].next(mut chance)
+        each[h] = much[std.num.min(h, 4)] * (slow + 0.6 * own.each[h][1].next(mut chance))
+    }
+    let breath = (steady + 0.4 * calm * wave * (1.0 - 0.35 * calm)).clamp(0.0, 1.15)
+    own.now = Blown { calm, breath, cents, each }
+}
+
+/// A slow random walk that always comes back, about 1 wide.
+@derive(Copy)
+struct Wander { keep: f32, a: f32, b: f32 }
+
+fn Wander.new(hz: f32, rate: f32, mut chance: block.Noise) -> Wander {
+    let keep = (-std.f32.TAU * hz * STEP.to_f32() / rate).exp()
+    Wander { keep, a: 1.7 * chance.next(), b: 1.2 * chance.next() }
+}
+
+fn Wander.next(mut own: Wander, mut chance: block.Noise) -> f32 {
+    own.a = own.keep * own.a + (1.0 - own.keep * own.keep).sqrt() * 1.73 * chance.next()
+    own.b += (1.0 - own.keep) * (own.a - own.b)
+    1.4 * own.b
+}
+
+fn key(freq: f32) -> f32 { 69.0 + 12.0 * (freq / 440.0).log2() }
+
+/// The lowest notes speak late and are full of air.
+fn low(key: f32) -> f32 { ((74.0 - key) / 15.0).clamp(0.0, 1.0) }
+
+/// How often the pipe is overblown: each register takes a smaller part of it.
+fn part(key: f32) -> f32 { if key < 73.5 { 1.0 } else if key < 86.5 { 2.0 } else { 3.0 } }
+
+struct Tone {
+    voice: u64 = 0
+    chance: block.Noise
+    /// Seconds since it began, since it was let go, and since the tongue came for the next note.
+    age: f32 = 0.0
+    gone: Option<f32> = .Some(1e9)
+    cut: Option<f32> = .None
+    /// The seconds a slur takes, in and out. Without one it is the tongue that starts or stops it.
+    slurs: [Option<f32>; 2] = [.None; 2]
+    /// When each overtone starts, and how long it takes to be there.
+    late: [f32; 12] = [0.0; 12]
+    time: [f32; 12] = [0.0; 12]
+    /// How long it was silent before: 0 for a quick note, 1 for a new phrase.
+    fresh: f32 = 1.0
+    strong: f32 = 0.0
+    /// Cents above the note as it starts, and all along.
+    slip: f32 = 0.0
+    off: f32 = 0.0
+    freq: f32 = 440.0
+    key: f32 = 69.0
+    phase: f32 = 0.0
+    pipe: block.Delay
+    deep: [f32; 2] = [0.0; 2]
+    now: Moment = Moment {}
+}
+
+/// A tone at one moment.
+@derive(Copy)
+struct Moment {
+    /// Turns in a sample.
+    turn: f32 = 0.0
+    levels: [f32; 12] = [0.0; 12]
+    air: f32 = 0.0
+    deep: f32 = 0.0
+    /// How much the tone chops the air.
+    chop: f32 = 0.0
+}
+
+fn Tone.new(rate: f32) -> Tone { Tone { chance: block.Noise.new(0), pipe: block.Delay.new(0.1, rate) } }
+
+fn Tone.clear(mut own: Tone, seed: u32) {
+    own.pipe.clear()
+    own = Tone { chance: block.Noise.new(seed), pipe: move own.pipe }
+}
+
+fn Tone.sounds(own: Tone) -> bool { if own.gone is .Some(gone) { gone < 0.7 } else { true } }
+
+fn Tone.begin(mut own: Tone, voice: u64, key: f32, slur: Option<f32>, down: bool, fresh: f32, strong: f32) {
+    let low = low(key)
+    let slow = 1.2 * (1.7 - strong) * (1.0 + low)
+    for h in 0..OVERTONES {
+        let (n, luck) = (h.to_f32(), own.chance.next().abs())
+        if slur is .Some(span) {
+            own.late[h] = if h < 3 { 0.0 } else { 0.1 * span }
+            own.time[h] = if h < 3 { span } else { span * (1.0 + 0.3 * n) + 0.02 * low * luck }
+        } else if h == 0 {
+            own.late[h] = 0.002 + 0.006 * luck + 0.012 * low
+            own.time[h] = 0.01 * slow
+        } else {
+            // Each overtone finds its feet at its own moment.
+            own.late[h] = 0.002 + 0.006 * luck + 0.003 * low * n
+            own.time[h] = (0.012 + 0.03 * low * n.min(5.0) * own.chance.next().abs()) * slow
+        }
+    }
+    own.voice = voice
+    own.age = 0.0
+    own.gone = .None
+    own.cut = .None
+    own.slurs = [slur, .None]
+    own.fresh = fresh
+    own.strong = strong
+    own.key = key
+    own.slip = if slur is .None { -6.0 - 10.0 * low } else if down { 14.0 } else { -14.0 }
+    own.off = 2.5 * own.chance.next()
+    own.phase = own.chance.next().abs()
+    own.now = Moment {}
+}
+
+/// How open an overtone is, from 0 to 1.
+fn Tone.open(own: Tone, h: u64) -> f32 {
+    let now = (own.age - own.late[h]).max(0.0)
+    let starts = if own.slurs[0] is .Some(_) {
+        block.smooth(0.0, 1.0, now / own.time[h]) * (1.0 - 0.32 * (-now / 0.03).exp())
+    } else {
+        let opens = 1.0 - (-1.6 * now / own.time[h]).exp()
+        opens * opens * (1.0 - 0.3 * (1.0 - own.fresh) * (-now / 0.035).exp())
+    }
+    let .Some(gone) = own.gone else { return starts }
+    if own.slurs[1] is .Some(span) { return starts * (1.0 - block.smooth(0.0, 1.0, gone / span)) }
+    let slowly = gone * gone / (gone + LAG)
+    let fades = (-slowly * (1.0 + 0.35 * h.to_f32()) / FADE).exp()
+    let cut = if own.cut is .Some(cut) { (-cut / CUT).exp() } else { 1.0 }
+    starts * fades * cut
+}
+
+fn Tone.act(mut own: Tone, freq: f32, size: f32, breath: f32, blown: Blown, rate: f32) {
+    if own.gone is .None {
+        own.freq = freq
+        own.key = key(freq * size)
+    }
+    let (falls, stops) = (0.0f32, 1.0f32)
+    if own.gone is .Some(gone) {
+        if own.slurs[1] is .Some(_) {
+            stops = (1.0 - block.smooth(0.0, 1.0, gone / 0.012)).sqrt()
+        } else {
+            falls = 25.0 * (1.0 - (-gone / 0.08).exp())
+            stops = (-gone / 0.05).exp()
+        }
+    }
+    let burst = 0.1 + own.fresh * (1.25 + 1.7 * (1.0 - own.strong))
+    let (slips, starts) = if own.slurs[0] is .Some(_) {
+        (0.012f32, block.smooth(0.0, 1.0, own.age / 0.012).sqrt())
+    } else {
+        (0.06f32, block.smooth(0.0, 1.0, own.age / 0.004) * (1.0 + burst * (-own.age / 0.028).exp()))
+    }
+    let cents = blown.cents + own.off + own.slip * (-own.age / slips).exp() - falls
+    let hz = own.freq * (cents / 1200.0).exp2()
+    own.now.turn = hz / rate
+    // Under a whisper the tone gives way before the air does.
+    let whisper = 30.0 * (1.0 - blown.calm / 0.15).max(0.0).pow(1.3)
+    let place = (own.key - 59.0).clamp(0.0, 35.999)
+    let (force, along) = if blown.breath < 0.55 { (0u64, (blown.breath - 0.15) / 0.4) } else { (1u64, (blown.breath - 0.55) / 0.45) }
+    for h in 0..OVERTONES {
+        let db = 11.0 + 1.25 * (block.mix(measured(force, h, place), measured(force + 1, h, place), along) - 91.0)
+        let heard = ((0.45 * rate / hz - h.to_f32()) / 2.0).clamp(0.0, 1.0)
+        own.now.levels[h] = heard * own.open(h) * block.gain(db + blown.each[h] - whisper)
+    }
+    let db = 18.0 * blown.breath + 0.35 * (own.key.min(90.0) - 71.0) - 45.0
+    own.now.air = breath * starts * stops * block.gain(db)
+    own.now.deep = own.now.air * (if part(own.key) == 1.0 { 0.12 } else { 0.5 })
+    own.now.chop = own.open(0)
+}
+
+fn measured(force: u64, h: u64, place: f32) -> f32 {
+    let semitone = place.to_u64()
+    let (one, next) = (OVERTONE_LEVELS[force][h][semitone], OVERTONE_LEVELS[force][h][semitone + 1])
+    block.mix(one.to_f32(), next.to_f32(), place.fract())
+}
+
+fn Tone.sound(mut own: Tone, from: Moment, mut sound: [f32; 32], mut air: [f32; 32], rate: f32) {
+    let to = own.now
+    // The air rings in the pipe, which is longer than the note once that is overblown.
+    let rings = part(own.key) / to.turn
+    let hz = to.turn * rate
+    let (deeper, less_deep) = (block.glide_hz(0.3 * hz, rate), block.glide_hz(1.7 * hz, rate))
+    for i in 0..STEP {
+        let along = (i + 1).to_f32() / STEP.to_f32()
+        own.phase += to.turn
+        own.phase -= own.phase.floor()
+        let tone = 0.0f32
+        for h in 0..OVERTONES {
+            let n = h.to_f32()
+            tone += block.mix(from.levels[h], to.levels[h], along) * block.sine((n + 1.0) * own.phase + 0.207 * n)
+        }
+        // The jet of air swings in and out of the pipe with the tone.
+        let swing = 1.0 + 0.85 * block.sine(own.phase + 0.41) + 0.5 * block.sine(2.0 * own.phase + 0.57)
+        let chops = block.mix(1.0, swing.max(0.0).sqrt(), block.mix(from.chop, to.chop, along))
+        let noise = 1.73 * own.chance.next() * chops
+        let ring = noise
+            + 0.4 * own.pipe.read(rings)
+            + 0.2 * (own.pipe.read(rings - 1.0) + own.pipe.read(rings + 1.0))
+        own.pipe.write(ring)
+        own.deep[0] += deeper * (ring - own.deep[0])
+        own.deep[1] += less_deep * (ring - own.deep[0] - own.deep[1])
+        sound[i] += tone + block.mix(from.deep, to.deep, along) * own.deep[1]
+        air[i] += block.mix(from.air, to.air, along) * (0.5 * noise + 0.55 * ring)
+    }
+}
+
+/// How strong each overtone is, blown softly, freely and hard, for each semitone from B3 to B6:
+/// `[` is the loudest, and a letter less is 1.25 dB. Measured from the flutes of the University of
+/// Iowa, which anyone may use.
+const OVERTONE_LEVELS: [[[u8; 37]; 12]; 3] = [
+    [
+        b"CDDFFECDCCEFGHHLHIJIKMNMKHLOLLLMPMNGM",
+        b"04:9<<>>=>>;:97:78;>?A=<<@<;;;8694423",
+        b"87385879<778669;885496887988456337,,/",
+        b"+//1//244+1/-12*0&+&&%'**.++)+*%*.'%'",
+        b"./,4/0433-/-)*))#$##$$%$%)%((%*%((##%",
+        b"('-./.-+,#'###############$$$#$#$##%%",
+        b"---+)&##)#$$####################&'##&",
+        b"#'%()&#&######################$#####%",
+        b"'*%%&############################$#&(",
+        b"#$#$##############################$&'",
+        b"###################################$%",
+        b"#####################################",
+    ],
+    [
+        b"DDEGFGHHJILMNONMNQRRPORTRSTSSTUSPUSRS",
+        b"EDEGIIJJKHKIIKKLJJIJEICDGIHKFEADD@GC@",
+        b">BCA=@@EHGKKJIFDFHGFCA>@C?<<@BAA=?=<:",
+        b"@@A<@;<>A;ABAB=B?9=:=97:;=<;:7656696:",
+        b"55;:>><=>BABA=?=67877989772337977323/",
+        b"<?>AA??=@5;94570547655414534644/5/686",
+        b";;<9954:330014-32110.2,0/-/-//,1560//",
+        b"6:835/1.15366550.0//4,*0/,2+,,421/-,*",
+        b"1724252.0222.-2-,+--++,/,*-+22-..-(--",
+        b"+2-0-,*0.-,,.,())+-*/---,/2+-++.-.../",
+        b"-0,(-)+,+*.-.,-*('))')%,--.%)-*++++,,",
+        b"-**%)+.*-.,*++,&&&(&((*/-,,%)********",
+    ],
+    [
+        b"EEFGGHIIKJMNOPONORRSSRSTTUUTSXYW[VZX[",
+        b"FFFHKKLLLJMNLMNPLOJLMKLMJNJMHGKGFHLLJ",
+        b"CFEGFHJKLKLNMKKKHJIHIIFBDDD?BCCEADAFD",
+        b"CFFDEEEEC?CCCD?CA@?@?>9<=?>=<<=;98<:?",
+        b"<?@ECB??@DBCC?A@:9:=9;;:9874:9:<99<=;",
+        b"=@@CBA@>B??;:9887:98965356468695747;>",
+        b"==>;:;=<8768366443431452201.424::9769",
+        b":?;8988;76588762131160/21.3/358742346",
+        b"4<983940444634400///--11.+/,54/000011",
+        b"07142.,101200./+--/,0.//-1402/0//2234",
+        b".11)3*11/.//0..,+*+*)*).//0)+/-,-----",
+        b"/+,'..00.0--...),),*-*,1.-.)*+++++++,",
+    ],
+]

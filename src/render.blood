@@ -1,0 +1,403 @@
+/// Runs a block over a sound or over notes.
+namespace render
+
+/// Quieter than this is silence. Far below hearing, as many notes or a whole piece through an
+/// impulse response add up.
+const QUIET: f32 = 1e-6
+/// How long a block must be silent to be over if it does not say so itself, which is longer than
+/// the space between two echoes.
+const REST: f32 = 4.1
+
+/// Seconds, and the value there.
+@derive(Copy, Eq)
+pub struct Point { pub time: f32, pub value: f32 }
+
+/// What a setting is over time.
+@derive(Eq)
+pub enum Value {
+    Fixed(f32),
+    /// With straight lines between them.
+    Points(Vec<Point>),
+    /// The left side of a sound.
+    Sound(Vec<f32>),
+    /// 1 for so many samples.
+    Held(u64),
+}
+
+/// `0.8`, `0:200,2:4000`, `lfo.wav`, or `lfo.wav:200:4000` for what 0 and 1 in it stand for.
+pub fn Value.parse(text: str, param: host.Param, rate: u32) -> Value needs { std.sys.Fs } fails { compile.Failed } {
+    if "$text:".contains(".wav:") { return .Sound(followed(text, param, rate)?) }
+    if !text.contains(":") { return fixed(host.number(text)?, param)? }
+    let points: Vec<Point> = []
+    for point in std.text.split(text, ",") {
+        let parts = std.text.splitn(point, ":", 2)
+        if parts.len() < 2 { fail compile.Failed { reason: "points are time:value" } }
+        points.push(Point { time: host.number(parts[0])?, value: host.number(parts[1])? })
+    }
+    moving(move points, param)?
+}
+
+fn followed(text: str, param: host.Param, rate: u32) -> Vec<f32> needs { std.sys.Fs } fails { compile.Failed } {
+    let parts = std.text.splitn("$text:", ".wav:", 2)
+    let path = "${parts[0]}.wav"
+    let ends = std.text.split(parts[1], ":")
+    let (low, high) = match ends.len() {
+        1 => (0.0f32, 1.0f32),
+        3 => (host.number(ends[0])?, host.number(ends[1])?),
+        _ => fail compile.Failed { reason: "a sound to follow is file.wav or file.wav:low:high" },
+    }
+    let sound = sound.Sound.read(path)?
+    if sound.rate != rate { fail compile.Failed { reason: "$path is at ${sound.rate} Hz, not $rate" } }
+    sound.sides[0].map { x => (low + x * (high - low)).clamp(param.min, param.max) }
+}
+
+fn Value.json(json: std.json.Value, param: host.Param) -> Value fails { compile.Failed } {
+    try {
+        if json.as_f64() is .Some(value) { return fixed(value.to_f32(), param)? }
+        let points: Vec<Point> = []
+        for i in 0..(if json.is_array() { json.len() } else { 0 }) {
+            let point = json.at(i) ?? std.json.Value.Null
+            let time = (point.at(0) ?? std.json.Value.Null).as_f64()
+            let value = (point.at(1) ?? std.json.Value.Null).as_f64()
+            if point.len() == 2 && time is .Some(time) && value is .Some(value) {
+                points.push(Point { time: time.to_f32(), value: value.to_f32() })
+            } else {
+                fail compile.Failed { reason: "not a number or a list of [seconds, value]" }
+            }
+        }
+        moving(move points, param)?
+    } catch { e => fail e.at(param.name) }
+}
+
+fn fixed(value: f32, param: host.Param) -> Value fails { compile.Failed } {
+    check(value, param)?
+    .Fixed(value)
+}
+
+fn moving(move points: Vec<Point>, param: host.Param) -> Value fails { compile.Failed } {
+    if points.is_empty() { fail compile.Failed { reason: "no points" } }
+    for i in 0..points.len() {
+        if i > 0 && points[i].time < points[i - 1].time { fail compile.Failed { reason: "the times must go up" } }
+        check(points[i].value, param)?
+    }
+    .Points(points)
+}
+
+fn check(value: f32, param: host.Param) fails { compile.Failed } {
+    if param.takes(value) { return }
+    fail compile.Failed { reason: "${measure.short(value)} is outside ${measure.short(param.min)} to ${measure.short(param.max)} ${param.unit}" }
+}
+
+/// After `index` samples.
+fn Value.at(own: Value, index: u64, rate: u32) -> f32 {
+    match own {
+        .Fixed(value) => value,
+        .Held(length) => if index < length { 1.0 } else { 0.0 },
+        .Sound(sound) => if index < sound.len() { sound[index] } else if sound.is_empty() { 0.0 } else { sound[sound.len() - 1] },
+        .Points(points) => {
+            let time = index.to_f32() / rate.to_f32()
+            let after = std.slice.partition_point(points, { point => point.time <= time })
+            if after == 0 { return points[0].value }
+            let a = points[after - 1]
+            if after == points.len() { return a.value }
+            let b = points[after]
+            a.value + (b.value - a.value) * (time - a.time) / (b.time - a.time)
+        },
+    }
+}
+
+struct Setting { name: str, value: std.json.Value }
+
+/// One note of a score: a time, a length, and any setting of the block for this note.
+pub struct Note { at: f32, length: f32, settings: Vec<Setting> = [] }
+
+pub fn Note.single(length: f32) -> Note { Note { at: 0.0, length } }
+
+pub fn score(text: str, seconds_per_beat: f32) -> Vec<Note> fails { compile.Failed } {
+    let list = std.json.Value.parse(text) catch { e => fail compile.Failed { reason: "$SCORE: ${e.format_in(std.bytes.of_str(text))}" } }
+    let .List { items } = list else { fail compile.Failed { reason: SCORE.clone() } }
+    let notes: Vec<Note> = []
+    for i in 0..items.len() {
+        notes.push(Note.read(items[i], seconds_per_beat) catch { e => fail e.at("note ${i + 1}") })
+    }
+    notes
+}
+
+const SCORE: str = r#"notes are a list such as [{"at": 0, "length": 0.5, "note": "C4"}]"#
+
+/// Its pitch becomes `freq`.
+fn Note.read(json: std.json.Value, seconds_per_beat: f32) -> Note fails { compile.Failed } {
+    let .Object { keys, values } = json else { fail compile.Failed { reason: SCORE.clone() } }
+    let note = Note { at: -1.0, length: 0.0 }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "at" => { note.at = (values[i].as_f64() ?? -1.0).to_f32() * seconds_per_beat },
+            "length" => { note.length = (values[i].as_f64() ?? 0.0).to_f32() * seconds_per_beat },
+            "note" => note.settings.push(Setting { name: "freq", value: std.json.Value.from_f64(frequency(values[i])?.to_f64()) }),
+            name => note.settings.push(Setting { name: name.clone(), value: values[i].clone() }),
+        }
+    }
+    if note.at < 0.0 { fail compile.Failed { reason: "`at` is the seconds from the start" } }
+    if note.length <= 0.0 { fail compile.Failed { reason: "`length` must be above 0" } }
+    if note.settings.count({ setting => setting.name == "freq" }) > 1 { fail compile.Failed { reason: "give `note` or `freq`" } }
+    note
+}
+
+/// A setting of the block that a note sets, until the next note starts.
+@derive(Eq)
+struct Own { param: u64, value: Value }
+
+/// A note as one voice of a block hears it, in samples.
+struct Heard { voice: u64 = 0, start: u64, end: u64, own: Vec<Own> = [] }
+
+fn Note.heard(own: Note, block: host.Block, rate: u32) -> Heard fails { compile.Failed } {
+    let start = frames(own.at, rate)
+    let heard = Heard { start, end: start + std.num.max(frames(own.length, rate), 1) }
+    for setting in own.settings {
+        let param = param(block, setting.name)?
+        heard.own.push(Own { param, value: Value.json(setting.value, block.description.params[param])? })
+    }
+    if block.description.param("gate") is .Some(param) { heard.own.push(Own { param, value: .Held(heard.end - start) }) }
+    heard
+}
+
+fn Heard.sets(own: Heard, param: u64) -> Option<u64> { own.own.find_index({ own => own.param == param }) }
+
+/// Gives every note the voice that has been free for longest, so the last note can ring out.
+fn hear(notes: Vec<Note>, block: host.Block, rate: u32) -> Vec<Heard> fails { compile.Failed } {
+    let description = block.description
+    let voices = description.voices
+    let heard: Vec<Heard> = []
+    for i in 0..notes.len() { heard.push(notes[i].heard(block, rate) catch { e => fail e.at("note ${i + 1}") }) }
+    heard.sort_by_key({ note => note.start })
+    let free = Vec.filled(voices, 0u64)
+    for i in 0..heard.len() {
+        let time = measure.fixed(heard[i].start.to_f32() / rate.to_f32(), 2)
+        if i > 0 && heard[i].start == heard[i - 1].start
+            && heard[i].own.filter({ own => own.param < description.shared }) != heard[i - 1].own.filter({ own => own.param < description.shared }) {
+            fail compile.Failed { reason: "notes that start together at $time s have other settings: put them in two runs" }
+        }
+        let first = 0u64
+        for voice in 1..voices { if free[voice] < free[first] { first = voice } }
+        if voices == 0 || free[first] > heard[i].start { fail compile.Failed { reason: "more than $voices notes at once at $time s" } }
+        heard[i].voice = first
+        free[first] = heard[i].end
+        if description.param("onset") is .Some(param) { heard[i].own.push(Own { param, value: .Fixed((i + 1).to_f32()) }) }
+    }
+    heard
+}
+
+/// One setting, of the whole block or of one voice, all through a run.
+struct Line {
+    param: u64
+    voice: u64
+    /// The notes that can set it, in order.
+    notes: Vec<u64>
+    /// Whether it is ever anything else than at the start.
+    moves: bool
+}
+
+fn lines(block: host.Block, values: Vec<Option<Value>>, notes: Vec<Heard>) -> Vec<Line> {
+    let description = block.description
+    let lines: Vec<Line> = []
+    for param in 0..description.params.len() {
+        let shared = param < description.shared
+        for voice in 0..(if shared { 1 } else { description.voices }) {
+            let own = [n for n in 0..notes.len() if shared || notes[n].voice == voice]
+            let moves = own.any({ n => notes[n].sets(param).is_some() })
+                || (if values[param] is .Some(value) { !(value is .Fixed(_)) } else { false })
+            lines.push(Line { param, voice, notes: own, moves })
+        }
+    }
+    lines
+}
+
+/// The next values: as the last note that has begun sets it, or else as in the whole run.
+fn Line.row(own: Line, param: host.Param, shared: Option<Value>, notes: Vec<Heard>, start: u64, rate: u32) -> [f32; 128] {
+    let row = [0.0f32; 128]
+    let begun = std.slice.partition_point(own.notes, { n => notes[n].start < start })
+    for i in 0..param.values {
+        let now = start + i
+        while begun < own.notes.len() && notes[own.notes[begun]].start <= now { begun += 1 }
+        row[i] = if shared is .Some(value) { value.at(now, rate) } else { param.default }
+        if begun == 0 { continue }
+        let note = notes[own.notes[begun - 1]]
+        if note.sets(own.param) is .Some(n) { row[i] = note.own[n].value.at(now - note.start, rate) }
+    }
+    row
+}
+
+pub fn frames(seconds: f32, rate: u32) -> u64 { (seconds * rate.to_f32()).round().to_u64() }
+
+/// The frequency of `C4`, `Bb3`, `F#5` or a MIDI number.
+pub fn frequency(note: std.json.Value) -> f32 fails { compile.Failed } {
+    let midi = if note.as_f64() is .Some(number) {
+        number.to_f32()
+    } else if note.as_str() is .Some(name) {
+        named(name)?
+    } else {
+        fail compile.Failed { reason: "`note` is a name such as C4, or a MIDI number" }
+    }
+    440.0 * ((midi - 69.0) / 12.0).exp2()
+}
+
+fn named(name: str) -> f32 fails { compile.Failed } {
+    let bytes = std.bytes.of_str(name)
+    let semitone = if bytes.len() > 1 { std.text.find("C D EF G A B", name[..1].upper()) ?? 12 } else { 12 }
+    let sharp = 0i64
+    let at = 1u64
+    while at < bytes.len() && (bytes[at] == '#' || bytes[at] == 'b') {
+        sharp += if bytes[at] == '#' { 1 } else { -1 }
+        at += 1
+    }
+    let octave = std.text.parse_i64(name[std.num.min(at, name.len())..]) ?? 99
+    if semitone > 11 || octave.abs() > 20 { fail compile.Failed { reason: "`$name` is not a note such as C4, F#3 or Bb2" } }
+    ((octave + 1) * 12 + semitone.to_i64() + sharp).to_f32()
+}
+
+pub fn param(block: host.Block, name: str) -> u64 fails { compile.Failed } {
+    let description = block.description
+    if description.param(name) is .Some(index) {
+        if description.plays(index) { fail compile.Failed { reason: "`at` and `length` of a note set the $name" } }
+        return index
+    }
+    let names = std.text.join([
+        description.params[index].name.clone() for index in 0..description.params.len() if !description.plays(index)
+    ], ", ")
+    fail compile.Failed { reason: "`${block.name}` has no `$name`. It has: $names" }
+}
+
+@derive(Copy)
+enum Length {
+    Exact(u64),
+    /// At least this long, then until it is over, but at most so much longer.
+    UntilOver { least: u64, longest: u64 },
+}
+
+/// What a block runs at: samples per second, and how many it makes at a time.
+@derive(Copy)
+pub struct Pace { pub rate: u32, pub frames: u64 = host.FRAMES }
+
+/// Runs a block that is as it started. Gives all its outputs.
+fn run(running: host.Running, block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, values: Vec<Option<Value>>, notes: Vec<Heard>, length: Length) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
+    let Pace { rate, frames } = pace
+    let latency = running.latency
+    let lines = lines(block, values, notes)
+    let description = block.description
+    let made = Vec.from_fn(description.outputs.len()) { _ => sound.Sound.silent(rate, 0) }
+    let heard = 0u64
+    let sounds = true
+    while !over(length, made[0].len(), heard, sounds, latency, rate) {
+        let start = made[0].len()
+        for index in 0..inputs.len() {
+            for side in 0..2 {
+                let row = [0.0f32; 128]
+                let samples = inputs[index].sides[side].view_of()
+                let _ = std.slice.copy_from(mut row, samples[std.num.min(start, samples.len)..])
+                running.set_input(description, index, side, row)
+            }
+        }
+        for line in lines {
+            if start > 0 && !line.moves { continue }
+            let row = line.row(description.params[line.param], values[line.param], notes, start, rate)
+            running.set_param(description, line.param, line.voice, row)
+        }
+        sounds = running.process(frames)?
+        for index in 0..made.len() {
+            let output = running.output(description, index)
+            for i in 0..frames {
+                if !(output[0][i] + output[1][i]).is_finite() {
+                    let time = measure.fixed((start + i).to_f32() / rate.to_f32(), 3)
+                    fail compile.Failed { reason: "`${block.name}` gives a value that is not a number at $time s" }
+                }
+                for side in 0..2 {
+                    let x = output[side][i]
+                    if description.outputs[index].control is .Some(control) {
+                        made[index].sides[side].push(x.clamp(control.min, control.max))
+                    } else {
+                        made[index].sides[side].push(x)
+                        if x.abs() > QUIET { heard = std.num.max(heard, start + i + 1) }
+                    }
+                }
+            }
+        }
+    }
+    let end = match length {
+        .Exact(length) => length + latency,
+        .UntilOver { least, .. } => std.num.max(heard, least + latency),
+    }
+    for sound in mut made {
+        sound.resize(end)
+        for side in mut sound.sides { side.drop_front(std.num.min(latency, end)) }
+    }
+    made
+}
+
+fn over(length: Length, now: u64, heard: u64, sounds: bool, latency: u64, rate: u32) -> bool {
+    match length {
+        .Exact(length) => now >= length + latency,
+        .UntilOver { least, longest } => now >= least + latency
+            && (!sounds || now >= heard + frames(REST, rate) || now >= least + latency + longest),
+    }
+}
+
+/// Plays notes, puts sounds through an effect, or both. `tail` is the most seconds it rings on.
+/// Gives all outputs of the block.
+pub fn play(block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, notes: Vec<Note>, values: Vec<Option<Value>>, seconds: Option<f32>, tail: f32) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
+    let rate = pace.rate
+    let step = block.description.step
+    if pace.frames == 0 || pace.frames > host.FRAMES || pace.frames % step != 0 {
+        let can = if step == host.FRAMES { "$step" } else { "$step or a multiple of it, up to ${host.FRAMES}" }
+        fail compile.Failed { reason: "`${block.name}` cannot make ${pace.frames} samples at a time, only $can" }
+    }
+    let longest = frames(tail, rate)
+    let running = block.start(rate)?
+    defer running.close()
+    // An instrument with one voice plays each note by itself, from how it started.
+    if block.description.voices == 1 && inputs.is_empty() {
+        let outputs = block.description.outputs
+        let whole = Vec.from_fn(outputs.len()) { _ => sound.Sound.silent(rate, 0) }
+        let order = Vec.from_fn(notes.len()) { i => i }
+        order.sort_by_key({ i => frames(notes[i].at, rate) })
+        for n in 0..order.len() {
+            let i = order[n]
+            if n > 0 && !running.reset()? { std.mem.replace(mut running, block.start(rate)?).close() }
+            let made = alone(running, block, pace, notes[i], values, longest) catch { e => fail e.at("note ${i + 1}") }
+            let at = frames(notes[i].at, rate)
+            // Sounds add up, but a control is that of the last note that has begun, as a setting is.
+            for n in 0..outputs.len() { if outputs[n].control.is_some() { whole[n].follow(made[n], at) } else { whole[n].add(made[n], at, 1.0) } }
+        }
+        let length = 0u64
+        for sound in whole { length = std.num.max(length, sound.len()) }
+        if seconds is .Some(seconds) { length = frames(seconds, rate) }
+        for n in 0..outputs.len() { if outputs[n].control.is_some() { whole[n].hold(length) } else { whole[n].resize(length) } }
+        return whole
+    }
+    let notes = hear(notes, block, rate)?
+    if seconds is .Some(seconds) { return run(running, block, pace, inputs, values, notes, .Exact(frames(seconds, rate)))? }
+    let least = 0u64
+    for input in inputs { least = std.num.max(least, input.len()) }
+    for note in notes { least = std.num.max(least, note.end) }
+    run(running, block, pace, inputs, values, notes, .UntilOver { least, longest })?
+}
+
+fn alone(running: host.Running, block: host.Block, pace: Pace, note: Note, values: Vec<Option<Value>>, longest: u64) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
+    let notes = hear([Note { at: 0.0, length: note.length, settings: note.settings.clone() }], block, pace.rate)?
+    let made = run(running, block, pace, [], values, notes, .UntilOver { least: notes[0].end, longest })?
+    let end = 0u64
+    for n in 0..made.len() { if block.description.outputs[n].control.is_none() { end = std.num.max(end, made[n].end(QUIET)) } }
+    // A control can go on while nothing is heard.
+    for n in 0..made.len() { made[n].resize(if block.description.outputs[n].control.is_none() { end } else { std.num.max(end, notes[0].end) }) }
+    made
+}
+
+/// A score without pitches is a mistake.
+pub fn pitched(block: host.Block, notes: Vec<Note>, values: Vec<Option<Value>>) fails { compile.Failed } {
+    if block.description.param("freq") is .Some(freq) && freq >= block.description.shared && values[freq].is_none() {
+        for i in 0..notes.len() {
+            if !notes[i].settings.any({ setting => setting.name == "freq" }) {
+                fail compile.Failed { reason: "note ${i + 1}: give it a `note` or a `freq`" }
+            }
+        }
+    }
+}

@@ -1,0 +1,323 @@
+namespace dsp
+
+/// Audio building blocks. Sounds go in and out as WAV files, so they fit any other tool.
+@derive(cli.Command)
+@cli.Command(name: "dsp", version: "0.1.0")
+enum Command {
+    /// All blocks: built-in, and those in ./blocks
+    List,
+    /// What a block does and all its settings
+    Info { @cli.Command(positional: true) block: str },
+    /// Run a block: play an instrument, or put sounds through an effect
+    Run {
+        @cli.Command(positional: true) block: str,
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "Sounds that go in (file.wav), and settings: name=0.8, name=0:200,2:4000 to move it over time in seconds, or name=file.wav to follow a sound. With name=file.wav:200:4000, 0 in the file is 200 and 1 is 4000")
+        arguments: Vec<str>,
+        @cli.Command(help: "What a block such as `sampler` plays: a recording, in.wav, or a JSON file of more: [{\"file\": \"low.wav\", \"note\": \"C2\", \"velocity\": 0.5, \"loop\": [0.8, 2.1]}]. `loop` is the seconds between which it goes round")
+        samples: Option<str>,
+        @cli.Command(short: "o", help: "out.wav, or name=out.wav for another output of the block. Give it once for each")
+        out: Vec<str>,
+        @cli.Command(help: "A JSON file of notes, or - for stdin: [{\"at\": 0, \"length\": 0.5, \"note\": \"C4\", \"velocity\": 0.8}]. A note can hold any setting of the block, as a number or as [[seconds, value], ...] from its start", allow_hyphen_values: true)
+        notes: Option<str>,
+        /// Count `at` and `length` of the notes in beats of this tempo, not seconds
+        @cli.Command(require: "notes") bpm: Option<f32>,
+        /// Without --notes: how long an instrument holds its one note, for which `freq` is a setting
+        @cli.Command(default: "0.5", conflicts: "notes") hold: f32,
+        /// The exact length
+        seconds: Option<f32>,
+        /// The most a sound rings on after its end, in seconds
+        @cli.Command(default: "20") tail: f32,
+        /// The sample rate of an instrument. An effect takes that of its input
+        @cli.Command(default: "48000") rate: u32,
+        /// How many samples it makes at a time, as in a live host that is this quick: `dsp info` shows what it can
+        @cli.Command(default: "128") frames: u64,
+    },
+    /// Put sounds together
+    Mix {
+        /// file.wav, file.wav@SECONDS or file.wav@SECONDS:DB
+        @cli.Command(positional: true) sounds: Vec<str>,
+        @cli.Command(short: "o") out: str,
+    },
+    /// Loudness, clipping, frequency balance, stereo and silence
+    Measure {
+        @cli.Command(positional: true) sounds: Vec<str>,
+        /// Also draw the waveform and spectrogram of the first sound to this PNG
+        image: Option<str>,
+    },
+    @cli.Command(help: "Make a clean impulse response, for `convolution`, of a recording of one or of anything that rings: no silence before it, no noise in its tail, and as loud as any other")
+    Impulse {
+        @cli.Command(positional: true) recording: str,
+        /// How many times as long it rings
+        @cli.Command(default: "1") stretch: f32,
+        @cli.Command(short: "o") out: str,
+    },
+    /// Start a block of your own, from a file that already works: name.blood or name.c
+    New { @cli.Command(positional: true) source: str },
+    /// Print the contract of a block, and what one in Blood finds in `block`: filters, delays, noise
+    Kit,
+    /// Compile a block to ./blocks, where the other commands find it by name
+    Build { @cli.Command(positional: true) source: str },
+    /// Write blocks, and the script that plays them, to a folder of a web page
+    Web {
+        @cli.Command(positional: true) folder: str,
+        @cli.Command(positional: true) blocks: Vec<str>,
+    },
+    /// Print the skill that tells an agent how to use all this
+    Skill,
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let command = cli.parse<Command>(std.os.args())?
+        provide { std.Unsafe, wasm.Wasmtime } { run(command)? }
+        0
+    } catch {
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage { message, usage, code, kind }),
+        compile.Failed { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            1
+        },
+    }
+}
+
+fn run(command: Command) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    match command {
+        .List => for (block, own) in host.list()? {
+            let description = block.description
+            let kind = match (description.inputs, description.voices > 0) {
+                (0, true) => "instrument",
+                (0, false) => "source",
+                (_, false) => "effect",
+                (_, true) => "effect that hears notes",
+            }
+            let own = if own { " (in ./blocks)" } else { "" }
+            print("${pad(block.name, 12)} ${pad(kind, 23)}  ${description.about}$own\n")?
+        },
+        .Info { block } => print(info(host.Block.find(block)?))?,
+        .Run { block, arguments, samples: played, out, notes, bpm, hold, seconds, tail, rate, frames } => {
+            let block = host.Block.find(block)?
+            if played is .Some(path) { block = block.load(samples.read(path)?)? }
+            let notes: Option<Vec<render.Note>> = if notes is .Some(path) {
+                .Some(render.score(read(path)?, 60.0 / (bpm ?? 60.0))?)
+            } else {
+                .None
+            }
+            let outs = outs(block, out)?
+            let made = play(block, arguments, notes, hold, seconds, tail, rate, frames)?
+            for (index, path) in outs {
+                if block.description.outputs[index].control is .Some(control) {
+                    save_control(made[index], control, path)?
+                } else {
+                    save(made[index], path)?
+                }
+            }
+        },
+        .Mix { sounds, out } => mix(sounds, out)?,
+        .Measure { sounds, image } => {
+            require(!sounds.is_empty(), "give it a sound, in.wav")?
+            for path in sounds { print(measure.report(path, sound.Sound.read(path)?))? }
+            if image is .Some(path) { print("${measure.picture(sound.Sound.read(sounds[0])?, path)?}\n")? }
+        },
+        .Impulse { recording, stretch, out } => {
+            require(stretch >= 0.1 && stretch <= 10.0, "--stretch is from 0.1 to 10")?
+            let sound = sound.Sound.read(recording)?
+            require(sound.peak() > 0.0, "$recording is silent")?
+            let cleaned = impulse.clean(sound, stretch)
+            save(cleaned.response, out)?
+            print(cleaned.found)?
+        },
+        .New { source } => new(source)?,
+        .Kit => for name in ["block.h", "block.blood"] { for file in embedded.SDK { if file.name == name { print("${file.text}\n")? } } },
+        .Build { source } => build(source)?,
+        .Web { folder, blocks } => web(folder, blocks)?,
+        .Skill => print(embedded.SKILL)?,
+    }
+}
+
+fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+fn require(right: bool, reason: str) fails { compile.Failed } { if !right { fail compile.Failed { reason: reason.clone() } } }
+
+fn pad(text: str, width: u64) -> str {
+    let padded = ""
+    std.text.push_pad_end(mut padded, text, width, std.text.Char(' '))
+    padded
+}
+
+fn info(block: host.Block) -> str {
+    let description = block.description
+    let text = "${block.name}: ${description.about}\n\n"
+    for param in description.params.view_of()[..description.shared] { text.push(described(param)) }
+    if description.voices > 0 {
+        let voices = if description.voices == 1 && description.inputs == 0 { "any number" } else { "${description.voices}" }
+        text.push("\nIts notes, $voices at once, each with its own:\n")
+        for index in description.shared..description.params.len() {
+            if !description.plays(index) { text.push(described(description.params[index])) }
+        }
+    }
+    if !description.samples.is_empty() { text.push("\nIts --samples:\n  ${description.samples}\n") }
+    if description.outputs.len() > 1 { text.push("\nWhat else comes out:\n") }
+    for output in description.outputs.view_of()[1..] {
+        let range = if output.control is .Some(control) { range(control.min, control.max, control.unit) } else { "sound" }
+        text.push("  ${pad(output.name, 12)} ${pad(range, 41)} ${output.about}\n")
+    }
+    let step = description.step
+    text.push("\nMakes ${if step < host.FRAMES { "$step samples at a time, or a multiple of that up to ${host.FRAMES}" } else { "${host.FRAMES} samples at a time" }}.\n")
+    text.push("\n  dsp run ${block.name}")
+    for i in 0..description.inputs { text.push(" in${i + 1}.wav") }
+    if !description.samples.is_empty() { text.push(" --samples in.json") }
+    if description.voices > 0 { text.push(" --notes notes.json") }
+    if description.shared > 0 { text.push(" ${description.params[0].name}=${measure.short(description.params[0].default)}") }
+    text.push(" -o out.wav")
+    for output in description.outputs.view_of()[1..] { text.push(" -o ${output.name}=${output.name}.wav") }
+    text.push("\n")
+    if !description.starts.is_empty() { text.push("\nSounds to start from. Change them until they are yours:\n") }
+    for start in description.starts {
+        let settings = std.text.join(start.settings.map({ setting => "${setting.0}=${measure.short(setting.1)}" }), " ")
+        text.push("\n  ${start.name}: ${start.about}\n    $settings\n")
+    }
+    text
+}
+
+fn described(param: host.Param) -> str {
+    "  ${pad(param.name, 12)} ${pad(range(param.min, param.max, param.unit), 24)} default ${pad(measure.short(param.default), 8)} ${param.about}\n"
+}
+
+fn range(min: f32, max: f32, unit: str) -> str { "${measure.short(min)} to ${measure.short(max)} $unit" }
+
+/// Which output goes to which file.
+fn outs(block: host.Block, out: Vec<str>) -> Vec<(u64, str)> fails { compile.Failed } {
+    require(!out.is_empty(), "say where it goes: -o out.wav")?
+    let outs: Vec<(u64, str)> = []
+    for text in out {
+        let equals = std.text.find(text, "=") catch { std.NotFound {} => {
+            outs.push((0, text.clone()))
+            continue
+        } }
+        let name = text[..equals].clone()
+        let .Some(index) = block.description.output(name) else {
+            let names = std.text.join(block.description.outputs.map({ output => output.name.clone() }), ", ")
+            fail compile.Failed { reason: "`${block.name}` has no output `$name`. It has: $names" }
+        }
+        outs.push((index, text[equals + 1..].clone()))
+    }
+    outs
+}
+
+fn play(block: host.Block, arguments: Vec<str>, notes: Option<Vec<render.Note>>, hold: f32, seconds: Option<f32>, tail: f32, rate: u32, frames: u64) -> Vec<sound.Sound> needs { std.sys.Fs, wasm.Wasmtime } fails { compile.Failed } {
+    let description = block.description
+    let sounds: Vec<sound.Sound> = []
+    for argument in arguments { if !argument.contains("=") { sounds.push(sound.Sound.read(argument)?) } }
+    let played = if description.samples.is_empty() { "" } else { ". What it plays goes in with --samples" }
+    require(sounds.len() <= description.inputs, "`${block.name}` takes ${description.inputs} sounds, not ${sounds.len()}$played")?
+    let rate = if sounds.is_empty() { rate } else { sounds[0].rate }
+    let inputs: Vec<sound.Sound> = []
+    for sound in move sounds { inputs.push(sound.at_rate(rate)) }
+
+    let values: Vec<Option<render.Value>> = Vec.from_fn(description.params.len()) { _ => .None }
+    for argument in arguments {
+        let equals = std.text.find(argument, "=") catch { std.NotFound {} => continue }
+        let name = argument[..equals].clone()
+        let index = render.param(block, name)?
+        values[index] = .Some(render.Value.parse(argument[equals + 1..], description.params[index], rate) catch { e => fail e.at(name) })
+    }
+
+    require(description.inputs == 0 || !inputs.is_empty(), "`${block.name}` is an effect: give it a sound, in.wav")?
+    require(notes.is_none() || description.voices > 0, "`${block.name}` plays no notes")?
+    if notes is .Some(notes) { render.pitched(block, notes, values)? }
+    let notes = notes ?? (if description.voices > 0 { [render.Note.single(hold)] } else { [] })
+    render.play(block, render.Pace { rate, frames }, inputs, notes, values, seconds, tail)?
+}
+
+fn read(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+    let bytes = if path == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.into_vec() } else { std.sys.Fs.read(path)? }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Says at once what a render often gets wrong.
+fn save(sound: sound.Sound, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+    sound.write(out)?
+    let peak = sound.peak()
+    let note = if peak < 1e-4 {
+        "  SILENT"
+    } else if peak > 1.0 {
+        "  over 0 dB: turn it down or put it through `limiter`"
+    } else {
+        ""
+    }
+    print("$out: ${measure.fixed(sound.seconds(), 2)} s, peak ${measure.fixed(measure.db(peak), 1)} dB$note\n")?
+}
+
+fn save_control(sound: sound.Sound, control: host.Control, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+    sound.write(out)?
+    let (low, high) = (control.max, control.min)
+    for x in sound.sides[0] {
+        low = low.min(x)
+        high = high.max(x)
+    }
+    print("$out: ${measure.fixed(sound.seconds(), 2)} s, from ${measure.fixed(low, 3)} to ${measure.fixed(high, 3)} ${control.unit}\n")?
+}
+
+fn mix(sounds: Vec<str>, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+    let parts: Vec<sound.Sound> = []
+    for text in sounds {
+        let split = std.text.rfind(text, "@") ?? text.len()
+        let path = text[..split].clone()
+        let place = std.text.splitn(text[std.num.min(split + 1, text.len())..].clone(), ":", 2)
+        let at = if split < text.len() { number(path, place[0])? } else { 0.0 }
+        let db = if place.len() > 1 { number(path, place[1])? } else { 0.0 }
+        require(at >= 0.0, "$path: it starts before 0 s")?
+        let heard = sound.Sound.read(path)?
+        let rate = if parts.is_empty() { heard.rate } else { parts[0].rate }
+        require(heard.rate == rate, "$path is at ${heard.rate} Hz, not $rate")?
+        let part = sound.Sound.silent(rate, 0)
+        part.add(heard, render.frames(at, rate), 10.0f32.pow(db / 20.0))
+        parts.push(part)
+    }
+    require(!parts.is_empty(), "no sounds")?
+    let whole = sound.Sound.silent(parts[0].rate, 0)
+    for part in parts { whole.add(part, 0, 1.0) }
+    save(whole, out)?
+    print(measure.arrangement(whole, parts))?
+}
+
+fn number(path: str, text: str) -> f32 fails { compile.Failed } { host.number(text) catch { e => fail e.at(path) } }
+
+fn new(source: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+    require(!std.sys.Fs.exists(source)?, "$source is already there")?
+    let template = match std.path.extension(source) ?? "" {
+        "blood" => std.text.replace(embedded.TEMPLATE_BLOOD, "namespace tone", "namespace ${compile.name(source)}"),
+        "c" => embedded.TEMPLATE_C.clone(),
+        _ => fail compile.Failed { reason: "name it something.blood or something.c" },
+    }
+    std.sys.Fs.write(source, std.bytes.of_str(template))?
+    print("$source: a working block to change. Then: dsp build $source\n")?
+}
+
+fn build(source: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    let work = std.test.TempDir.with_prefix("dsp")?
+    defer std.test.TempDir.close_quiet(move work)
+    let name = compile.name(source)
+    let made = "${work.path()}/$name.wasm"
+    compile.block(source, embedded.SDK, work.path(), made)?
+    host.Block.open(made)?.check()?
+    std.sys.Fs.make_dir_all(host.FOLDER)?
+    let out = "${host.FOLDER}/$name.wasm"
+    let _ = std.sys.Fs.copy_file(made, out)?
+    print("$out: use it as `$name`\n")?
+}
+
+fn web(folder: str, blocks: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
+    require(!blocks.is_empty(), "name the blocks to write")?
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/dsp-blocks.js", std.bytes.of_str(embedded.SCRIPT))?
+    for name in blocks {
+        let block = host.Block.find(name)?
+        std.sys.Fs.write("$folder/${block.name}.wasm", block.wasm)?
+    }
+    print("$folder: dsp-blocks.js and ${blocks.len()} blocks. How to use them is at the top of the script\n")?
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "block"
+    caps: []
+    ffi: Ffi { symbols: ["memchr"] }
+}

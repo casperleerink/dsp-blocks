@@ -1,0 +1,367 @@
+namespace sampler
+
+/// Plays recordings as an instrument, at any pitch. Each note takes the one that is nearest in pitch
+/// and then in velocity, and takes of the same note in turn. freq 440 is a recording without a pitch
+/// as it is.
+@repr(C) @derive(Copy, block.Rows)
+@block.Rows(
+    samples: "Recordings of an instrument, each with its `note` and `velocity`. One is enough, and more sound more real",
+    starts: """
+        keys touch=0.6: Struck or plucked notes that stop when let go
+        kit track=0 release=20 touch=0.4 vary=0.4: Drums and noises, each as recorded and to its end
+        pad attack=0.6 release=1.5 start=0.1 touch=0.8: Swells out of anything, best with a loop
+        """
+)
+pub struct Rows {
+    /// How long it takes to come in. 0 leaves the start as recorded
+    @block.Rows(default: "0", min: "0", max: "10", unit: "s")
+    pub attack: [f32; 128]
+    /// How long it takes to die once let go. 20 lets a hit ring to its end
+    @block.Rows(default: "0.3", min: "0.005", max: "30", unit: "s")
+    pub release: [f32; 128]
+    /// Where in the recording a note starts: 0.5 is halfway
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    pub start: [f32; 128]
+    /// How far the pitch follows the note. 0 is always as recorded, for drums and noises
+    @block.Rows(default: "1", min: "0", max: "1", unit: "ratio")
+    pub track: [f32; 128]
+    /// How much duller, and not only quieter, a note is that is softer than its recording
+    @block.Rows(default: "0.5", min: "0", max: "1", unit: "ratio")
+    pub touch: [f32; 128]
+    /// How much each note differs from the last, so that one recording is not a machine
+    @block.Rows(default: "0.2", min: "0", max: "1", unit: "ratio")
+    pub vary: [f32; 128]
+    pub voices: [block.Voice; 16]
+    @block.Rows(step: "1")
+    pub frames: u32
+}
+
+/// Notes that sound at once, with those that ring on. One more ends the oldest.
+const SOUNDS: u64 = 64
+/// How fast that goes, and a start inside a recording comes in, in seconds: too fast to hear, too slow
+/// to click.
+const SOON: f32 = 0.005
+/// Under this nothing can be heard.
+const QUIET: f32 = 1e-7
+
+pub struct Block {
+    rate: f32
+    tape: Tape
+    /// When each recording was last played, in notes.
+    played: Vec<u32> = []
+    struck: u32 = 0
+    onsets: [f32; 16] = [0.0; 16]
+    sounds: Vec<Sound>
+}
+
+impl block.Block<Rows> for Block {
+    fn new(rate: f32) -> Block { Block { rate, tape: Tape.new(), sounds: Vec.with_capacity(2 * SOUNDS) } }
+
+    fn load(mut own: Block, move samples: block.Samples) {
+        own.played = Vec.filled(samples.all.len(), 0)
+        for n in 0..samples.all.len() { own.tape.seams.push(Seam.new(samples, n)) }
+        own.tape.samples = move samples
+    }
+
+    fn reset(mut own: Block) -> bool {
+        std.slice.fill(mut own.played, 0)
+        own.struck = 0
+        own.onsets = [0.0; 16]
+        own.sounds.clear()
+        true
+    }
+
+    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+        for i in 0..rows.frames.to_u64() {
+            for voice in 0..16 {
+                let onset = rows.voices[voice].onset[i]
+                if onset != own.onsets[voice] { own.strike(rows, voice, i) }
+                own.onsets[voice] = onset
+            }
+            let made = [0.0f32; 2]
+            for sound in mut own.sounds {
+                sound.follow(rows, i, own.tape, own.rate)
+                let heard = sound.next(own.tape, rows.touch[i])
+                for side in 0..2 { made[side] += heard[side] }
+            }
+            for side in 0..2 { output[side][i] = made[side] }
+        }
+        own.sounds.retain { sound => !sound.over }
+        !own.sounds.is_empty()
+    }
+}
+
+fn Block.strike(mut own: Block, rows: Rows, voice: u64, i: u64) {
+    for n in 0..own.sounds.len() {
+        let gone = n + SOUNDS <= own.sounds.len()
+        if gone || own.sounds[n].voice == .Some(voice) { own.sounds[n].end(if gone { SOON } else { rows.release[i] }, own.rate) }
+    }
+    own.struck += 1
+    let sample = own.nearest(rows.voices[voice].freq[i], rows.voices[voice].velocity[i])
+    own.played[sample] = own.struck
+    let noise = block.Noise.new(own.struck)
+    let _ = noise.next()
+    let vary = rows.vary[i]
+    let attack = if rows.start[i] > 0.0 { rows.attack[i].max(SOON) } else { rows.attack[i] }
+    own.sounds.push(Sound {
+        sample
+        voice: .Some(voice)
+        at: rows.start[i].to_f64() * own.tape.samples.all[sample].frames.to_f64()
+        rise: block.glide(attack / 3.0, own.rate)
+        // Up to 20 cents and 3 dB.
+        detune: (vary * noise.next() * 20.0 / 1200.0).exp2()
+        gain: block.gain(3.0 * vary * noise.next())
+        dull: 0.15 * vary * (1.0 + noise.next())
+    })
+}
+
+/// The recording that is nearest to a note, and of those the one that has not been played for longest.
+fn Block.nearest(own: Block, freq: f32, velocity: f32) -> u64 {
+    let (best, least) = (0u64, std.f32.MAX)
+    for n in 0..own.played.len() {
+        let sample = own.tape.samples.all[n]
+        // In whole semitones, of which the velocity is always less than one.
+        let far = (12.0 * (freq / sample.freq).log2()).abs().round() + 0.5 * (velocity - sample.velocity).abs()
+        if far < least || far == least && own.played[n] < own.played[best] {
+            best = n
+            least = far
+        }
+    }
+    best
+}
+
+/// A note that plays.
+struct Sound {
+    sample: u64
+    /// The one that it is the last note of.
+    voice: Option<u64>
+    /// In frames of its recording.
+    at: f64
+    step: f64 = 0.0
+    kernel: u64 = 0
+    freq: f32 = 0.0
+    track: f32 = 0.0
+    velocity: f32 = 0.0
+    level: f32 = 0.0
+    rise: f32
+    /// What is left of it after each sample, once it is let go.
+    fall: f32 = 1.0
+    detune: f32
+    gain: f32
+    dull: f32
+    low: [f32; 2] = [0.0; 2]
+    /// How fast `low` follows.
+    lows: f32 = 0.0
+    over: bool = false
+}
+
+/// Lets go of it, to die in so many seconds.
+fn Sound.end(mut own: Sound, seconds: f32, rate: f32) {
+    own.voice = .None
+    own.fall = own.fall.min((-6.9 / (seconds * rate)).exp())
+}
+
+/// Does what its voice does.
+fn Sound.follow(mut own: Sound, rows: Rows, i: u64, tape: Tape, rate: f32) {
+    let .Some(voice) = own.voice else { return }
+    let voice = rows.voices[voice]
+    own.velocity = voice.velocity[i]
+    if voice.freq[i] != own.freq || rows.track[i] != own.track {
+        own.freq = voice.freq[i]
+        own.track = rows.track[i]
+        let sample = tape.samples.all[own.sample]
+        let ratio = (own.track * (own.freq / sample.freq).log2()).exp2() * own.detune
+        own.step = (ratio * sample.rate / rate).to_f64()
+        own.kernel = Kernel.of(own.step)
+        // The highs of a soft note go from its second partial.
+        own.lows = block.glide_hz(2.0 * sample.freq * ratio, rate)
+    }
+    if voice.gate[i] < 0.5 { own.end(rows.release[i], rate) }
+}
+
+fn Sound.next(mut own: Sound, tape: Tape, touch: f32) -> [f32; 2] {
+    if own.over { return [0.0; 2] }
+    let sample = tape.samples.all[own.sample]
+    let force = own.velocity / sample.velocity.max(0.01)
+    let heard = tape.read(own.sample, own.at, own.kernel)
+    own.level = if own.fall < 1.0 { own.level * own.fall } else { own.level + (1.0 - own.level) * own.rise }
+    let highs = 1.0 - (touch * (1.0 - force) + own.dull).clamp(0.0, 1.0)
+    for side in 0..2 {
+        own.low[side] += (heard[side] - own.low[side]) * own.lows
+        heard[side] = block.mix(own.low[side], heard[side], highs) * own.level * own.gain * force
+    }
+    own.at = tape.seams[own.sample].around(own.at + own.step)
+    own.over = own.at >= sample.frames.to_f64() + REACH.to_f64() || own.fall < 1.0 && own.level * force < QUIET
+    heard
+}
+
+/// The recordings, and how to read them between two frames.
+struct Tape { samples: block.Samples, seams: Vec<Seam> = [], kernels: Vec<Kernel> }
+
+fn Tape.new() -> Tape { Tape { samples: block.Samples.none(), kernels: Vec.from_fn(KERNELS) { n => Kernel.new(n) } } }
+
+fn Tape.read(own: Tape, sample: u64, at: f64, kernel: u64) -> [f32; 2] {
+    let kernel = own.kernels[kernel]
+    let seam = own.seams[sample]
+    let whole = at.floor()
+    let first = whole.to_i64() + 1 - (kernel.taps / 2).to_i64()
+    let sewn = seam.length > 0.0 && first >= seam.start
+    let heard = [0.0f32; 2]
+    for side in 0..2 {
+        let sound = if sewn { seam.sides[side].view_of() } else { own.samples.side(sample, side) }
+        heard[side] = kernel.read(sound, if sewn { first - seam.start } else { first }, (at - whole).to_f32())
+    }
+    heard
+}
+
+const KERNELS: u64 = 13
+/// How far to both sides the widest kernel reads.
+const REACH: u64 = 128
+const PHASES: u64 = 64
+
+/// A lowpass that reads between frames. Each is for steps up to a quarter of an octave more than the
+/// last, from 1, and takes out what would fold back into hearing at that step.
+struct Kernel { taps: u64, rows: Vec<f32> }
+
+fn Kernel.of(step: f64) -> u64 { std.num.min((4.0 * step.max(1.0).log2()).ceil().to_u64(), KERNELS - 1) }
+
+fn Kernel.new(n: u64) -> Kernel {
+    let widest = (n.to_f32() / 4.0).exp2()
+    let half = (4.0 * widest).ceil().to_u64() * 4
+    let rows: Vec<f32> = []
+    for phase in 0..PHASES + 1 {
+        let between = phase.to_f32() / PHASES.to_f32()
+        let row = Vec.from_fn(2 * half) { tap => block.lowpass(tap.to_f32() + 1.0 - half.to_f32() - between, 1.0 / widest, half.to_f32()) }
+        let sum = block.sum(row)
+        for tap in row { rows.push(tap / sum) }
+    }
+    Kernel { taps: 2 * half, rows }
+}
+
+/// Nothing is before the start of a sound or after its end.
+fn Kernel.read(own: Kernel, sound: [f32], first: i64, between: f32) -> f32 {
+    let row = (between * PHASES.to_f32()).to_u64() * own.taps
+    let along = (between * PHASES.to_f32()).fract()
+    let (a, b) = (own.rows[row..row + own.taps], own.rows[row + own.taps..row + 2 * own.taps])
+    let last = first + own.taps.to_i64()
+    if first >= 0 && last <= sound.len.to_i64() { return between_rows(sound[first.to_u64()..last.to_u64()], a, b, along) }
+    let near = [0.0f32; 256]
+    for n in 0..own.taps {
+        let at = first + n.to_i64()
+        if at >= 0 && at < sound.len.to_i64() { near[n] = sound[at.to_u64()] }
+    }
+    between_rows(near[..own.taps], a, b, along)
+}
+
+/// The sum of a sound times what is `along` the way from one row to the next.
+fn between_rows(sound: [f32], a: [f32], b: [f32], along: f32) -> f32 {
+    let sums = block.fours(0.0)
+    let along = block.fours(along)
+    for four in 0..sound.len / 4 {
+        let from = std.simd.f32x4.load_slice(a, 4 * four)
+        let to = std.simd.f32x4.load_slice(b, 4 * four)
+        sums = sums + std.simd.f32x4.load_slice(sound, 4 * four) * (from + along * (to - from))
+    }
+    sums.reduce_add()
+}
+
+/// How long the end of a loop takes to become what was before its start, in seconds.
+const FADE: f32 = 0.05
+
+/// What is heard around the end of a loop, in place of the recording there, so that going round has no
+/// click. After the end it goes on as the loop does.
+struct Seam { start: i64 = 0, end: f64 = 0.0, length: f64 = 0.0, sides: [Vec<f32>; 2] = [[], []] }
+
+fn Seam.new(samples: block.Samples, n: u64) -> Seam {
+    let sample = samples.all[n]
+    let (from, to) = (sample.loops[0].to_f64(), meeting(samples, n))
+    if to == 0.0 { return Seam {} }
+    let length = to - from
+    let fade = (FADE * sample.rate).to_f64().min(from).min(length / 2.0)
+    let start = (to - fade).floor().to_i64() - 2 * REACH.to_i64()
+    let count = (to.ceil().to_i64() - start).to_u64() + 2 * REACH + 4
+    let sides = [Vec.new<f32>(), Vec.new<f32>()]
+    for side in 0..2 {
+        let sound = samples.side(n, side)
+        let (own, before) = (0.0f32, 0.0f32)
+        let both = 0.0f32
+        for i in 0..fade.to_u64() {
+            let (x, y) = (cubic(sound, to - 1.0 - i.to_f64()), cubic(sound, from - 1.0 - i.to_f64()))
+            own += x * x
+            before += y * y
+            both += x * y
+        }
+        // Two sounds that are alike add up to more than two that are not.
+        let alike = (both / (own * before).sqrt().max(1e-9)).clamp(0.0, 1.0)
+        for i in 0..count {
+            let at = (start + i.to_i64()).to_f64()
+            let heard = if at - length > to - fade {
+                // A loop so short that this is sewn too.
+                cubic(sides[side], at - length - start.to_f64())
+            } else if at >= to {
+                cubic(sound, at - length)
+            } else if at > to - fade {
+                let (sin, cos) = (((at - to + fade) / fade).to_f32() * std.f32.HALF_PI).sin_cos()
+                (cubic(sound, at) * cos + cubic(sound, at - length) * sin) / (1.0 + 2.0 * sin * cos * alike).sqrt()
+            } else {
+                cubic(sound, at)
+            }
+            sides[side].push(heard)
+        }
+    }
+    Seam { start, end: to + REACH.to_f64(), length, sides }
+}
+
+/// How much the frames before `to` are as those before `from`, against others before `to`.
+fn alike(samples: block.Samples, n: u64, from: u64, to: u64, count: u64) -> f32 {
+    let (both, own) = (0.0f32, 0.0f32)
+    for side in 0..2 {
+        let sound = samples.side(n, side)
+        let end = sound[to - count..to]
+        both += block.dot(end, sound[from - count..from])
+        own += block.dot(end, end)
+    }
+    both / own.sqrt().max(1e-9)
+}
+
+/// The most frames before both ends of a loop that are compared.
+const COMPARED: u64 = 1024
+
+/// Where a loop ends best: at most half a wave from where it was asked to, and where the sound is most as
+/// it was before its start. Two that do not meet would take each other out as one becomes the other.
+fn meeting(samples: block.Samples, n: u64) -> f64 {
+    let sample = samples.all[n]
+    let asked = sample.loops[1].to_f64()
+    let (from, to) = (sample.loops[0].to_u64(), sample.loops[1].to_u64())
+    let count = std.num.min(std.num.min(from, (to - from) / 2), COMPARED)
+    let half = std.num.min((0.5 * sample.rate / sample.freq).to_u64(), count)
+    let (best, most) = (to, alike(samples, n, from, to, count) * 1.001)
+    for end in to - half..std.num.min(to + half, sample.frames) + 1 {
+        let now = alike(samples, n, from, end, count)
+        if now > most {
+            best = end
+            most = now
+        }
+    }
+    asked + best.to_f64() - to.to_f64()
+}
+
+/// Goes round, once all that is read around it is as the loop does.
+fn Seam.around(own: Seam, at: f64) -> f64 {
+    if own.length == 0.0 || at < own.end { return at }
+    own.end - own.length + (at - own.end).rem_euclid(own.length)
+}
+
+/// A sound between two of its frames, and exactly itself at one.
+fn cubic(sound: [f32], at: f64) -> f32 {
+    let whole = at.floor()
+    let t = (at - whole).to_f32()
+    let (p, m, n) = (t + 1.0, t - 1.0, t - 2.0)
+    let shares = [-t * m * n / 6.0, p * m * n / 2.0, -p * t * n / 2.0, p * t * m / 6.0]
+    let sum = 0.0f32
+    for i in 0..4 {
+        let from = whole.to_i64() - 1 + i.to_i64()
+        if from >= 0 && from < sound.len.to_i64() { sum += sound[from.to_u64()] * shares[i] }
+    }
+    sum
+}

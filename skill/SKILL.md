@@ -14,6 +14,7 @@ dsp run drum --notes hits.json players=12 ring=1.5 -o drums.wav                 
 dsp run horn --notes brass.json players=6 blaze=0.6 -o brass.wav                 # velocity moves loudness and brightness
 dsp run flute --notes tune.json breath=2 -o flute.wav                             # notes that touch are slurred, a gap is a new tongue
 dsp run synth --notes lead.json solo=1 cutoff=0:600,8:3000 vibrato=13 -o lead.wav      # your own sounds, played by a hand
+dsp run sampler --samples piano.json --notes tune.json -o piano.wav              # your recordings as an instrument
 dsp run reverb brass.wav size=35 decay=2.5 mix=0.3 -o wet.wav                    # an effect
 dsp run throat --notes chant.json singers=8 rasp=0.5 -o chant.wav                 # each note a syllable
 dsp run filter saw.wav cutoff=0:200,4:3000 resonance=0.5 drive=6 -o warm.wav     # an analog ladder, or analog=0: clean
@@ -23,6 +24,13 @@ dsp run reverb hit.wav mix=0:0,2:1 -o away.wav                                  
 dsp mix kick.wav wet.wav@0:-4 vocal.wav@8.5:-2 -o mix.wav                        # file@seconds:dB
 dsp run limiter mix.wav gain=4 -o song.wav                                       # last
 dsp measure song.wav wet.wav --image song.png
+```
+
+Some blocks have more outputs than their sound: `dsp info` lists them. Name each that you want with its own `-o`. A control among them, such as an envelope, moves a setting of another block:
+
+```sh
+dsp run follower drums.wav -o envelope=env.wav                                    # a block of your own with that output
+dsp run filter pad.wav cutoff=env.wav:200:4000 -o opened.wav                      # 0 in the file is 200 Hz, 1 is 4000 Hz
 ```
 
 WAV files come out as 32-bit float, so nothing between two steps clips.
@@ -36,7 +44,7 @@ Write a script that makes the notes, not the JSON by hand:
  {"at": 1, "length": 0.5, "freq": [[0, 110], [0.1, 131]]}]
 ```
 
-`at` and `length` are seconds, or beats with `--bpm`. A list of `[seconds, value]` moves a value from the start of the note, here a slide. A note can set any setting of its block the same way, for itself only.
+`at` and `length` are seconds, or beats with `--bpm`. A list of `[seconds, value]` moves a value from the start of the note, here a slide. A note can set any setting of its block the same way, for itself only. What all notes share goes on the command line, also `freq` and `velocity`. To try a sound, leave out `--notes`: `dsp run horn freq=110 --hold 2 -o try.wav`.
 
 A syllable for `throat`, here "bao" that swells and closes. Vary the vowels, lengths and pushes: the same syllable twice sounds like a machine.
 
@@ -46,6 +54,22 @@ A syllable for `throat`, here "bao" that swells and closes. Vary the vowels, len
 ```
 
 `dsp info synth` ends with sounds to start from: a lead, a pad, a bass, struck wood, bells, a blown pipe. Pick the nearest, then move its material, waves and filter until it belongs to this game or song alone.
+
+## Recordings as an instrument
+
+`sampler` plays any WAV files at any pitch: recorded ones, or hits and notes that you made with other blocks. `--samples` is one file, or a list of more:
+
+```json
+[{"file": "low-soft.wav", "note": "C2", "velocity": 0.3, "loop": [0.8, 2.1]},
+ {"file": "low-hard.wav", "note": "C2", "velocity": 1},
+ {"file": "low-hard-2.wav", "note": "C2", "velocity": 1},
+ {"file": "high.wav", "note": "C4", "velocity": 1}]
+```
+
+- `note` (or `freq`) and `velocity` say how it was played. Each note takes the nearest pitch, and of that the nearest velocity. Files with the same of both are takes, which play in turn.
+- A recording every 3 to 5 semitones sounds real. One that is moved by an octave sounds like a toy, which can be what you want.
+- `loop` is the seconds between which it goes round while the note is held. Start it after the attack, where the sound is steady: what is before its start is faded into its end.
+- Drums are one `note` for each, and `track=0 release=20`.
 
 ## You cannot hear it, so measure it
 
@@ -64,12 +88,12 @@ After each part and after the mix, run `dsp measure` and look at the `--image`. 
 ```sh
 dsp run place length=60 width=28 height=24 distance=18 decay=3.2 -o hall.wav     # make one, of any size in metres
 dsp impulse church-recording.wav -o church.wav                                   # clean a recorded one: always do this
-dsp run convolution drums.wav church.wav mix=0.4 -o wet.wav
+dsp run convolution drums.wav --samples church.wav mix=0.4 -o wet.wav
 ```
 
 - Think of real numbers: how big it is, how long it rings, what the walls are of. `dsp info place` helps. Then vary what no real place could: a cathedral of 20 s, a room of glass, a jar of 20 cm.
 - Anything that rings is one: a knock on a barrel, a hit of `drum`, a chord that dies. Put it through `dsp impulse`, which also makes it longer with `--stretch`.
-- A place in a place: `dsp run convolution jar.wav hall.wav mix=1 movement=0 -o jar-in-hall.wav` is an impulse response too.
+- A place in a place: `dsp run convolution jar.wav --samples hall.wav mix=1 movement=0 -o jar-in-hall.wav` is an impulse response too.
 - `mix=0.2` to `0.5` is a sound in a place, `mix=1` is inside an object. All parts of a piece in one place belong together.
 
 Recorded ones that are free. Read the licence of each file again before you ship it:
@@ -88,13 +112,27 @@ Recorded ones that are free. Read the licence of each file again before you ship
 Only for a sound that must also play live in a browser, or that others should use. For a file, a script that writes a WAV is just as good.
 
 ```sh
-dsp new growl.rs     # or growl.c: a block that works, to change
-dsp kit              # what a block in Rust can use: a clean and an analog filter, delays, noise
-dsp build growl.rs   # to ./blocks/growl.wasm, then `dsp run growl` like any other
+dsp new growl.blood     # or growl.c: a block that works, to change
+dsp kit                 # the contract, and what a block in Blood can use: filters, delays, noise
+dsp build growl.blood   # to ./blocks/growl.wasm, then `dsp run growl` like any other
 ```
+
+To give more than one sound, or an envelope or a meter that others can follow, add outputs: `dsp kit` shows how, at `Block` and at `output` and `control`.
+
+To play recordings, a wavetable or anything else that is too big to compute, add `samples`: `dsp kit` shows how, at `load` in Blood and at `samples` and `room` in C. They come in once, before the first sample, so do slow work on them there. Never put them in the block itself.
+
+To get right:
+
+- A setting that is read once per call is `k-rate`: `f32` in Blood, `float` in C. One that moves within it is `a-rate`: a row of 128.
+- `process` gives whether it still sounds. `false` too early cuts its tail, so give `block.heard(output)` for an instrument, of each sound it makes, and for an effect with a delay `Rest`. In C, 1 is safe if you cannot know.
+- Start a note where `onset` changes, not where `gate` rises: notes can touch.
+- To be quick under a finger, a block makes fewer samples at a time: `frames` in Blood, `step` and `process_frames` in C, as in the new block. Then never go past `frames` in a row. Without it, it is always 128, which is fine for most. `dsp run growl --frames 32` plays it that way.
+- `reset` lets the next note play on the same copy, so that fast notes never wait for a new one. Put back everything that `process` changes: `dsp build` checks it.
 
 A block from someone else is one `.wasm` file: put it in `./blocks`. It cannot reach files or the network.
 
 ## Live, in a browser
 
-`dsp web public/audio horn reverb` writes those blocks and `dsp-blocks.js`; its first lines show how to use it. The settings you found with `dsp run` sound the same there.
+`dsp web public/audio horn reverb` writes those blocks and `dsp-blocks.js`; its first lines show how to use it. The settings you found with `dsp run` sound the same there, and `node(synth.starts.lead)` is a sound to start from. Another output goes where you want with `node.connect(to, block.output("envelope"))`. What goes in with `--samples` also works there, next to its sounds: `loadBlock(context, "sampler.wasm", { samples: "piano.json" })`.
+
+For keys and hits that must answer at once, `new AudioContext({ latencyHint: 0, renderSizeHint: 32 })` where the browser has it. `dsp info` shows which blocks can make 32 samples at a time. The others come later there, by what is in `block.latency`.
