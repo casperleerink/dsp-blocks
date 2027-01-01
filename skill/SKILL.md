@@ -31,7 +31,10 @@ Some blocks have more outputs than their sound: `dsp info` lists them. Name each
 ```sh
 dsp run compressor pad.wav kick.wav key=1 -o ducked.wav -o reduction=down.wav     # how many dB the kick pushes the pad down
 dsp run eq choir.wav bass=down.wav:0:-1 -o thinner.wav                            # 0 in the file is 0 dB, 1 is -1 dB
+dsp run filter choir.wav cutoff=down.wav:0:25:8000:800 -o duller.wav              # 0 in the file is 8000 Hz, 25 is 800
 ```
+
+`dsp run` prints from where to where a control goes. All of it has to stay within the range of the setting.
 
 WAV files come out as 32-bit float, so nothing between two steps clips.
 
@@ -78,7 +81,7 @@ After each part and after the mix, run `dsp measure` and look at the `--image`. 
 - No part is SILENT, and none clips.
 - The balance. One part should own the sub and bass. When two parts are strong in the same band, let one make `room` for the other with `eq`, turn it down there, or move it an octave.
 - Contrast. `dsp mix` says how much the biggest moment rises, and how many parts already play before it. A rise of 3 dB is not felt, 8 to 10 is. Do not add parts to the big moment: take them out of what comes before, down to one or two.
-- The end. A `fastest fall` of 10 dB or more in a second sounds cut off. Let the last sound ring, with nothing new after it.
+- The end. A `fastest fall` of 10 dB or more in a second sounds cut off. Let the last sound ring, with nothing new after it. A short effect can die that fast, but not if it is `heard` until the very end of its file.
 - Loudness. Compare two versions at the same loudness, as the louder one always seems better.
 
 ## A real place, or inside an object

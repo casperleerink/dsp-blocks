@@ -7,7 +7,7 @@ pub struct Rows {
     pub input: [[f32; 128]; 2]
     pub second: [[f32; 128]; 2]
     /// Makes room for the second input, by at most this. 6 for a lead, 9 for a voice
-    @block.Rows(default: "0", min: "0", max: "24", unit: "dB")
+    @block.Rows(default: "0", min: "0", max: "24", unit: "dB", hears: "second")
     pub room: f32
     /// 20 to 60 Hz
     @block.Rows(default: "0", min: "-48", max: "24", unit: "dB")

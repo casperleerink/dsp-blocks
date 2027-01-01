@@ -163,6 +163,30 @@ test "the reduction of a compressor is how far it turns a sound down" {
     }
 }
 
+/// Why it is refused, if it is.
+fn tried(effect: host.Block, sounds: u64, setting: str, value: render.Value) -> str needs { wasm.Wasmtime } {
+    try {
+        let values = set(effect, [])?
+        values[render.param(effect, setting)?] = .Some(value.clone())
+        let _ = render.play(effect, render.Pace { rate: RATE }, Vec.from_fn(sounds) { _ => loud() }, [], values, .None, 0.0)?
+        ""
+    } catch { compile.Failed { reason } => reason }
+}
+
+test "a setting that listens to a second sound is refused without one" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        for (name, setting) in [("compressor", "key"), ("eq", "room")] {
+            let effect = host.Block.find(name)?
+            let moving = render.Value.Points([render.Point { time: 0.0, value: 0.0 }, render.Point { time: 0.1, value: 1.0 }])
+            for value in [render.Value.Fixed(1.0), moving] {
+                assert tried(effect, 1, setting, value).contains("`$setting` listens to a sound that is not there")
+                assert tried(effect, 2, setting, value) == ""
+            }
+            assert tried(effect, 1, setting, .Fixed(0.0)) == ""
+        }
+    }
+}
+
 /// Seconds of noise that dies, different on both sides.
 fn echo(seconds: f32) -> sound.Sound {
     let heard = sound.Sound.silent(RATE, render.frames(seconds, RATE))
@@ -392,6 +416,17 @@ test "the filter cuts the same clean or analog, but only the ladder warms" {
             let loud = through(filter, [tones([Tone { hz: 200.0, level: 0.5 }])], [("analog", analog), ("drive", 6.0)], 0.0)?
             let overtone = tone(loud, 400.0, 0.25) - tone(loud, 200.0, 0.25)
             assert (overtone > -60.0) == (analog > 0.5)
+        }
+    }
+}
+
+test "a ladder at rest is silent, from its first sample and while it is moved" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let filter = host.Block.find("filter")?
+        for kind in [0.0f32, 1.0, 2.0] {
+            let values = set(filter, [("cutoff", 260.0), ("drive", 24.0), ("kind", kind)])?
+            values[render.param(filter, "resonance")?] = .Some(.Points([render.Point { time: 0.0, value: 0.0 }, render.Point { time: 0.1, value: 0.9 }]))
+            assert render.play(filter, render.Pace { rate: RATE }, [sound.Sound.silent(RATE, 9600)], [], values, .None, 0.0)?[0].peak() < 1e-6
         }
     }
 }

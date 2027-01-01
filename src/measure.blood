@@ -101,11 +101,13 @@ fn level(moments: [f64]) -> f64 {
 
 /// 4 s, in moments.
 const PART: u64 = 40
+/// So many dB under the loudest part, nothing is left of a sound.
+const GONE: f64 = 30.0
 
-/// The level of its loudest part, in dB.
+/// The level of its loudest part, in dB, or of all of it if it is shorter than that.
 fn loudest(moments: [f64]) -> f64 {
     let most = -1e9f64
-    for at in PART..moments.len + 1 { most = most.max(level(moments[at - PART..at])) }
+    for at in std.num.clamp(moments.len, 1, PART)..moments.len + 1 { most = most.max(level(moments[at.saturating_sub(PART)..at])) }
     most
 }
 
@@ -115,29 +117,40 @@ struct Change { at: u64, db: f64 }
 /// The moment a sound rises the most into its loudest level, and by how many dB.
 fn rise(moments: [f64]) -> Option<Change> {
     let loudest = loudest(moments)
+    // From nothing is a start, not a rise, and then it needs room before it can rise.
+    let start = moments.find_index({ moment => level([moment]) > loudest - 40.0 }) ?? moments.len
     let most: Option<Change> = .None
     for at in PART..std.num.max(moments.len.saturating_sub(PART), PART) {
         let (before, after) = (level(moments[at - PART..at]), level(moments[at..at + PART]))
-        // From nothing is a start, not a rise.
-        if after > loudest - 3.0 && before > loudest - 40.0 { most = larger(most, Change { at, db: after - before }) }
+        if before <= loudest - 40.0 { start = std.num.max(start, at) }
+        if at >= start + PART && after > loudest - 3.0 { most = larger(most, Change { at, db: after - before }) }
     }
     most
 }
 
-/// Where it falls the fastest and nothing louder follows, and by how many dB in a second.
+/// Where it falls the fastest and nothing as loud follows, and by how many dB in a second. After its
+/// end there is silence, so a sound that is cut off there falls too.
 fn fall(moments: [f64]) -> Option<Change> {
-    let loud = loudest(moments) - 25.0
+    let gone = loudest(moments) - GONE
+    let padded = Vec.from_fn(moments.len + 10) { i => if i < moments.len { moments[i] } else { 0.0 } }
     let most: Option<Change> = .None
-    for at in 10..std.num.max(moments.len.saturating_sub(PART), 10) {
-        let before = level(moments[at - 10..at])
-        if before <= loud || loudest(moments[at + 5..std.num.min(at + 65, moments.len)]) >= before - 1.0 { continue }
-        let db = level(moments[at - 5..at]) - level(moments[at + 5..at + 10])
-        most = larger(most, Change { at, db: db.min(40.0) })
+    for at in 1..moments.len + 1 {
+        let before = level(moments[at.saturating_sub(10)..at])
+        let rest = moments[std.num.min(at + 5, moments.len)..std.num.min(at + 65, moments.len)]
+        if before <= gone || loudest(rest) >= before - 1.0 { continue }
+        let db = level(moments[at.saturating_sub(5)..at]).max(gone) - level(padded[at + 5..at + 10]).max(gone)
+        most = larger(most, Change { at, db })
     }
-    most
+    let .Some(Change { at, db }) = most else { return .None }
+    // Somewhere in the half second between the two parts, so where it falls the most at once.
+    let step: Option<Change> = .None
+    for at in at..at + 6 { step = larger(step, Change { at, db: level(padded[at - 1..at]) - level(padded[at..at + 1]) }) }
+    .Some(Change { at: if step is .Some(step) { step.at } else { at }, db })
 }
 
+/// A change that rounds to 0 dB is none.
 fn larger(most: Option<Change>, next: Change) -> Option<Change> {
+    if next.db < 0.5 { return most }
     if most is .Some(most) { if most.db > next.db { return .Some(most) } }
     .Some(next)
 }
@@ -148,14 +161,17 @@ pub fn arrangement(whole: sound.Sound, parts: Vec<sound.Sound>) -> str {
     let parts = parts.map { part => moments(part) }
     let .Some(rise) = rise(whole) else { return "" }
     let time = fixed(rise.at.to_f32() / 10.0, 1)
-    let (before, after) = (playing(whole, parts, rise.at - PART), playing(whole, parts, rise.at))
+    let (before, after) = (playing(whole, parts, rise.at - PART, rise.at - ENTRY), playing(whole, parts, rise.at, rise.at + PART))
     "  biggest rise ${signed(rise.db.to_f32())} dB at $time s: $before of ${parts.len()} parts play before it, $after after\n"
 }
 
-/// How many of the parts are heard from a moment on.
-fn playing(whole: Vec<f64>, parts: Vec<Vec<f64>>, from: u64) -> u64 {
-    let quiet = level(whole[from..std.num.min(from + PART, whole.len())]) - 25.0
-    parts.count { part => level(part[std.num.min(from, part.len())..std.num.min(from + PART, part.len())]) > quiet }
+/// What enters this many moments before a rise is part of it.
+const ENTRY: u64 = 5
+
+/// How many of the parts are heard between two moments.
+fn playing(whole: Vec<f64>, parts: Vec<Vec<f64>>, from: u64, to: u64) -> u64 {
+    let quiet = level(whole[from..to]) - 25.0
+    parts.count { part => level(part[std.num.min(from, part.len())..std.num.min(to, part.len())]) > quiet }
 }
 
 /// The power of each frequency, of `columns` moments spread over a sound.
@@ -289,7 +305,7 @@ pub fn picture(heard: sound.Sound, path: str) -> str needs { std.sys.Fs } fails 
     let png = image.png_encode(image.Image { w: WIDTH.to_u32(), h: height.to_u32(), pixels: picture.pixels }) catch {
         _ => fail compile.Failed { reason: "$path: it is no picture" }
     }
-    std.sys.Fs.write(path, png) catch { e => fail compile.Failed { reason: "$e" } }
+    std.sys.Fs.write_atomic(path, png) catch { e => fail compile.Failed { reason: "$e" } }
     "$path: waveform on top (red clips), spectrogram below. A dotted line every ${short(line_every)} s, and at 100 Hz, 1 kHz and 10 kHz from the bottom up; brighter is louder, over 80 dB"
 }
 
@@ -342,4 +358,29 @@ test "a rise and a cut are found, but not a fade in or a hole before something b
 
     let text = arrangement(song, [tone([(31.0, 0.05)]), tone([(17.0, 0.0), (8.0, 0.4)])])
     assert text.contains("1 of 2 parts play before it, 2 after")
+}
+
+test "what enters just before a rise is part of it, and parts that start together do not rise" {
+    let (quiet, entry) = (tone([(20.0, 0.06)]), tone([(9.96, 0.0), (10.04, 0.4)]))
+    let whole = tone([(9.96, 0.06), (10.04, 0.86)])
+    assert arrangement(whole, [quiet, entry.clone(), entry]).contains("1 of 3 parts play before it, 3 after")
+    for silence in [0.0f32, 2.0, 4.0, 7.96] {
+        let part = tone([(silence, 0.0), (12.0, 0.2)])
+        assert arrangement(tone([(silence, 0.0), (12.0, 0.4)]), [part.clone(), part]) == ""
+        // Nor after a long silence.
+        assert rise(moments(tone([(6.0, 0.4), (8.0 + silence, 0.0), (12.0, 0.4)]))).is_none()
+    }
+}
+
+test "a sound that is cut off at its end falls there, however short, and one that fades or grows does not" {
+    for seconds in [0.3f32, 1.0, 3.0, 6.0, 20.0] {
+        let .Some(fall) = fall(moments(tone([(seconds, 0.3)]))) else { assert false }
+        assert fall.at == (seconds * 10.0).round().to_u64() && fall.db > 25.0
+    }
+    let faded = Vec.from_fn(20 * 48000) { i => 0.3 * (-0.5 * i.to_f32() / 48000.0).exp() * (i.to_f32() * 0.05).sin() }
+    let .Some(fading) = fall(moments(sound.Sound { rate: 48000, sides: [faded.clone(), faded.clone()] })) else { assert false }
+    assert fading.db < 5.0
+    faded.reverse()
+    let .Some(cut) = fall(moments(sound.Sound { rate: 48000, sides: [faded.clone(), faded] })) else { assert false }
+    assert cut.at == 200 && cut.db > 25.0
 }

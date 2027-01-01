@@ -18,6 +18,9 @@
 //   param NAME RATE DEFAULT MIN MAX UNIT WHAT IT DOES
 //       A setting. RATE is `a-rate` for a value per sample, or `k-rate` for one per call of
 //       `process`. All before the last are one word.
+//   hears NAME INPUT
+//       After the line of a param of the whole block: unless it is at its default, it listens to this
+//       input, where 1 is the first. So a host can say that a sound is missing.
 //   samples WHAT THEY ARE
 //       It plays recordings that its host gives it before it starts: see `samples`.
 //   voices COUNT

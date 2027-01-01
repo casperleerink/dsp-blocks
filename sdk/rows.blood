@@ -27,6 +27,8 @@ pub struct RowAttrs {
     pub min: str = ""
     pub max: str = ""
     pub unit: str = ""
+    /// The sound that goes in which it listens to, unless it is at its default.
+    pub hears: str = ""
     /// Of a setting of a voice, in place of a doc comment.
     pub about: str = ""
     /// Of `frames`.
@@ -150,18 +152,23 @@ fn refuse<T>(field: str, reason: str) -> T fails { std.meta.Refused } {
 
 /// The text of the contract.
 fn description(s: std.meta.Schema) -> str fails { std.meta.Refused } {
-    let inputs = 0u64
+    let inputs: Vec<str> = []
     let settings = ""
     // The host finds everything by its place, so it is in the order of the contract.
     let place = 0u64
     for field in s.fields() {
         let next = match kind(s, field.ty) {
             .Some(.Sound) => {
-                inputs += 1
+                inputs.push(field.name.clone())
                 0u64
             },
             .Some(.Setting(moves)) => {
                 settings.push(setting(field, moves)?)
+                let hears = std.meta.attr_str(field.attrs, "hears", "")?
+                if !hears.is_empty() {
+                    let input = inputs.find_index({ input => input == hears }) ?? refuse<u64>(field.name, "it hears `$hears`, which is no sound that goes in")?
+                    settings.push("hears ${field.name} ${input + 1}\n")
+                }
                 1u64
             },
             .Some(.Voices { count, of }) => {
@@ -190,7 +197,7 @@ fn description(s: std.meta.Schema) -> str fails { std.meta.Refused } {
     for start in std.text.lines(std.meta.attr_str(attrs, "starts", "")?) {
         if !std.text.trim(start).is_empty() { starts.push("start ${std.text.trim(start)}\n") }
     }
-    "about ${line(std.meta.def_info(s, s.target).doc)}\ninputs $inputs\n$samples$settings$starts"
+    "about ${line(std.meta.def_info(s, s.target).doc)}\ninputs ${inputs.len()}\n$samples$settings$starts"
 }
 
 /// The text of the contract for all outputs but the first.

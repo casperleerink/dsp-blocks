@@ -11,7 +11,7 @@ enum Command {
     /// Run a block: play an instrument, or put sounds through an effect
     Run {
         @cli.Command(positional: true) block: str,
-        @cli.Command(positional: true, allow_hyphen_values: true, help: "Sounds that go in (file.wav), and settings: name=0.8, name=0:200,2:4000 to move it over time in seconds, or name=file.wav to follow a sound. With name=file.wav:200:4000, 0 in the file is 200 and 1 is 4000")
+        @cli.Command(positional: true, allow_hyphen_values: true, help: "Sounds that go in (file.wav), and settings: name=0.8, name=0:200,2:4000 to move it over time in seconds, or name=file.wav to follow a sound. With name=file.wav:200:4000, 0 in the file is 200 and 1 is 4000. With name=file.wav:0:20:200:4000, 0 is 200 and 20 is 4000")
         arguments: Vec<str>,
         @cli.Command(help: "What a block such as `sampler` plays: a recording, in.wav, or a JSON file of more: [{\"file\": \"low.wav\", \"note\": \"C2\", \"velocity\": 0.5, \"loop\": [0.8, 2.1]}]. `loop` is the seconds between which it goes round")
         samples: Option<str>,
@@ -159,7 +159,7 @@ fn info(block: host.Block) -> str {
             if !description.plays(index) { text.push(described(description.params[index])) }
         }
     }
-    if !description.samples.is_empty() { text.push("\nIts --samples:\n  ${description.samples}\n") }
+    if !description.samples.is_empty() { text.push("\nIts --samples, a sound or a JSON file of more:\n  ${description.samples}\n") }
     if description.outputs.len() > 1 { text.push("\nWhat else comes out:\n") }
     for output in description.outputs.view_of()[1..] {
         let kind = if output.control is .Some(control) { range(control.values, control.min, control.max, control.unit) } else { "sound" }
@@ -173,7 +173,7 @@ fn info(block: host.Block) -> str {
     text.push("\nMakes $count. An a-rate value can differ for each, and a k-rate one is the same for all.\n")
     text.push("\n  dsp run ${block.name}")
     for i in 0..description.inputs { text.push(" in${i + 1}.wav") }
-    if !description.samples.is_empty() { text.push(" --samples in.json") }
+    if !description.samples.is_empty() { text.push(" --samples recording.wav") }
     if description.voices > 0 { text.push(" --notes notes.json") }
     if description.shared > 0 { text.push(" ${description.params[0].name}=${measure.short(description.params[0].default)}") }
     text.push(" -o out.wav")
@@ -302,7 +302,7 @@ fn new(source: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, 
         "c" => embedded.TEMPLATE_C.clone(),
         _ => fail compile.Failed { reason: "name it something.blood or something.c" },
     }
-    std.sys.write_text(source, template)?
+    std.sys.Fs.write_atomic(source, std.bytes.of_str(template))?
     print("$source: a working block to change. Then: dsp build $source\n")?
 }
 
@@ -322,10 +322,10 @@ fn build(source: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
 fn web(folder: str, blocks: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
     require(!blocks.is_empty(), "name the blocks to write")?
     std.sys.Fs.make_dir_all(folder)?
-    std.sys.write_text("$folder/dsp-blocks.js", embedded.SCRIPT)?
+    std.sys.Fs.write_atomic("$folder/dsp-blocks.js", std.bytes.of_str(embedded.SCRIPT))?
     for name in blocks {
         let block = host.Block.find(name)?
-        std.sys.Fs.write("$folder/${block.name}.wasm", block.wasm)?
+        std.sys.Fs.write_atomic("$folder/${block.name}.wasm", block.wasm)?
     }
     print("$folder: dsp-blocks.js and ${blocks.len()} blocks. How to use them is at the top of the script\n")?
 }

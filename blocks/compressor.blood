@@ -21,7 +21,7 @@ pub struct Rows {
     @block.Rows(default: "0", min: "-24", max: "36", unit: "dB")
     pub makeup: [f32; 128]
     /// 0 listens to the sound itself, 1 to the second input
-    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio")
+    @block.Rows(default: "0", min: "0", max: "1", unit: "ratio", hears: "second")
     pub key: [f32; 128]
     /// From the dry sound to the compressed one
     @block.Rows(default: "1", min: "0", max: "1", unit: "ratio")

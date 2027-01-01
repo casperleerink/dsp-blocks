@@ -271,6 +271,7 @@ pub fn Ladder.next(mut ladder: Ladder, x: f32, tuning: Tuning) -> Filtered {
 /// each waits for itself. `g` and `resonance` are those of a `Tuning`, and can glide.
 @derive(Copy)
 pub struct Ladders {
+    /// All as far from where they settle without a sound, so 0 is a ladder at rest.
     priv memory: [simd<f32, 4>; 4] = [fours(0.0); 4]
     /// What went into the first stage, and what came out of each.
     priv now: [simd<f32, 4>; 5] = [fours(0.0); 5]
@@ -303,6 +304,9 @@ pub fn Ladders.next(mut ladders: Ladders, x: simd<f32, 4>, g: simd<f32, 4>, reso
     let back = fours(4.3) * resonance
     // It loses its lows as it peaks. This gives half of that back.
     let x = x * (one + back).sqrt() + lean
+    let settled = lean / (one + back)
+    for stage in mut ladders.memory { stage = stage + settled }
+    for stage in mut ladders.now { stage = stage + settled }
     // What a stage passes depends on where it ends up, so this starts from the last sample.
     for _ in 0..2 {
         let stage = [fours(0.0); 4]
@@ -323,8 +327,10 @@ pub fn Ladders.next(mut ladders: Ladders, x: simd<f32, 4>, g: simd<f32, 4>, reso
     for n in 0..4 { ladders.memory[n] = fours(2.0) * ladders.now[n + 1] - ladders.memory[n] }
     let bent = [fours(0.0); 5]
     for n in 0..5 { bent[n] = ladders.now[n] * passes(ladders.now[n]) }
+    for stage in mut ladders.memory { stage = stage - settled }
+    for stage in mut ladders.now { stage = stage - settled }
     Four {
-        low: ladders.now[4] - lean / (one + back)
+        low: ladders.now[4]
         band: fours(3.0) * (bent[2] - fours(2.0) * bent[3] + bent[4])
         high: bent[0] - fours(4.0) * bent[1] + fours(6.0) * bent[2] - fours(4.0) * bent[3] + bent[4]
     }

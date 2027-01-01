@@ -24,7 +24,8 @@ pub enum Value {
     Held(u64),
 }
 
-/// `0.8`, `0:200,2:4000`, `lfo.wav`, or `lfo.wav:200:4000` for what 0 and 1 in it stand for.
+/// `0.8`, `0:200,2:4000`, `lfo.wav`, `lfo.wav:200:4000` for what 0 and 1 in it stand for, or
+/// `down.wav:0:20:200:4000` for what 0 and 20 do.
 pub fn Value.parse(text: str, param: host.Param, rate: u32) -> Value needs { std.sys.Fs } fails { compile.Failed } {
     if "$text:".contains(".wav:") { return .Sound(followed(text, param, rate)?) }
     if !text.contains(":") { return fixed(host.number(text)?, param)? }
@@ -41,14 +42,32 @@ fn followed(text: str, param: host.Param, rate: u32) -> Vec<f32> needs { std.sys
     let parts = std.text.splitn("$text:", ".wav:", 2)
     let path = "${parts[0]}.wav"
     let ends = std.text.split(parts[1], ":")
-    let (low, high) = match ends.len() {
-        1 => (0.0f32, 1.0f32),
-        3 => (host.number(ends[0])?, host.number(ends[1])?),
-        _ => fail compile.Failed { reason: "a sound to follow is file.wav or file.wav:low:high" },
+    let (from, to, low, high) = match ends.len() {
+        1 => (0.0f32, 1.0f32, 0.0f32, 1.0f32),
+        3 => (0.0f32, 1.0f32, host.number(ends[0])?, host.number(ends[1])?),
+        5 => (host.number(ends[0])?, host.number(ends[1])?, host.number(ends[2])?, host.number(ends[3])?),
+        _ => fail compile.Failed { reason: "a sound to follow is file.wav, file.wav:low:high for what 0 and 1 in it are, or file.wav:from:to:low:high for any two" },
     }
+    if from == to { fail compile.Failed { reason: "${measure.short(from)} in $path cannot be two values" } }
     let sound = sound.Sound.read(path)?
     if sound.rate != rate { fail compile.Failed { reason: "$path is at ${sound.rate} Hz, not $rate" } }
-    sound.sides[0].map { x => (low + x * (high - low)).clamp(param.min, param.max) }
+    let side = sound.sides[0].clone()
+    let slope = (high - low) / (to - from)
+    let (least, most) = (std.f32.MAX, -std.f32.MAX)
+    for x in side {
+        least = least.min(x)
+        most = most.max(x)
+    }
+    // What only rounding puts outside is not.
+    let slack = 1e-4 * (param.max - param.min)
+    let (first, last) = (low + (least - from) * slope, low + (most - from) * slope)
+    for value in [first, last] {
+        if side.is_empty() || value >= param.min - slack && value <= param.max + slack { continue }
+        let ends = "${measure.short(least)} to ${measure.short(most)}"
+        let stands_for = "${measure.short(first)} to ${measure.short(last)}"
+        fail compile.Failed { reason: "$path goes from $ends, which stands for $stands_for: ${outside(value, param)}. To say what those are: $path:${measure.short(least)}:${measure.short(most)}:low:high" }
+    }
+    side.map { x => (low + (x - from) * slope).clamp(param.min, param.max) }
 }
 
 fn Value.json(json: std.json.Value, param: host.Param) -> Value fails { compile.Failed } {
@@ -85,7 +104,11 @@ fn moving(move points: Vec<Point>, param: host.Param) -> Value fails { compile.F
 
 fn check(value: f32, param: host.Param) fails { compile.Failed } {
     if param.takes(value) { return }
-    fail compile.Failed { reason: "${measure.short(value)} is outside ${measure.short(param.min)} to ${measure.short(param.max)} ${param.unit}" }
+    fail compile.Failed { reason: outside(value, param) }
+}
+
+fn outside(value: f32, param: host.Param) -> str {
+    "${measure.short(value)} is outside ${measure.short(param.min)} to ${measure.short(param.max)} ${param.unit}"
 }
 
 /// After `index` samples.
@@ -103,6 +126,16 @@ fn Value.at(own: Value, index: u64, rate: u32) -> f32 {
             let b = points[after]
             a.value + (b.value - a.value) * (time - a.time) / (b.time - a.time)
         },
+    }
+}
+
+/// Whether it is never anything else.
+fn Value.stays(own: Value, at: f32) -> bool {
+    match own {
+        .Fixed(value) => value == at,
+        .Points(points) => points.all { point => point.value == at },
+        .Sound(sound) => sound.all { x => x == at },
+        .Held(_) => false,
     }
 }
 
@@ -139,7 +172,7 @@ fn Note.read(json: std.json.Value, seconds_per_beat: f32) -> Note fails { compil
     }
     if note.at < 0.0 { fail compile.Failed { reason: "`at` is the seconds from the start" } }
     if note.length <= 0.0 { fail compile.Failed { reason: "`length` must be above 0" } }
-    if note.settings.count({ setting => setting.name == "freq" }) > 1 { fail compile.Failed { reason: "give `note` or `freq`" } }
+    if note.settings.count({ setting => setting.name == "freq" }) > 1 { fail compile.Failed { reason: "give `note` or `freq`, not both" } }
     note
 }
 
@@ -346,6 +379,13 @@ pub fn play(block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, notes: Vec<
     if pace.frames == 0 || pace.frames > host.FRAMES || pace.frames % step != 0 {
         let can = if step == host.FRAMES { "$step" } else { "$step or a multiple of it, up to ${host.FRAMES}" }
         fail compile.Failed { reason: "`${block.name}` cannot make ${pace.frames} samples at a time, only $can" }
+    }
+    for hears in block.description.hears {
+        let param = block.description.params[hears.param]
+        let still = if values[hears.param] is .Some(value) { value.stays(param.default) } else { true }
+        if hears.input >= inputs.len() && !still {
+            fail compile.Failed { reason: "`${param.name}` listens to a sound that is not there: give `${block.name}` ${hears.input + 1} sounds, not ${inputs.len()}" }
+        }
     }
     let longest = frames(tail, rate)
     let running = block.start(rate)?

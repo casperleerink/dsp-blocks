@@ -72,7 +72,7 @@ pub fn Sound.read(path: str) -> Sound needs { std.sys.Fs } fails { compile.Faile
 }
 
 pub fn Sound.write(own: Sound, path: str) needs { std.sys.Fs } fails { compile.Failed } {
-    std.sys.Fs.write(path, own.encode()) catch { e => fail compile.Failed { reason: "$e" } }
+    std.sys.Fs.write_atomic(path, own.encode()) catch { e => fail compile.Failed { reason: "$e" } }
 }
 
 const FRAME: u64 = 8

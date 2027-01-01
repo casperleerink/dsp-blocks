@@ -28,6 +28,10 @@ pub struct Control {
     pub unit: str
 }
 
+/// A setting that listens to one of the sounds that go in, unless it is at its default.
+@derive(Copy)
+pub struct Hears { pub param: u64, pub input: u64 }
+
 /// Settings that make a sound of their own, to go on from.
 pub struct Start {
     pub name: str
@@ -46,6 +50,7 @@ pub struct Description {
     pub voices: u64 = 0
     /// Those of the whole block, and then those of each voice.
     pub params: Vec<Param> = []
+    pub hears: Vec<Hears> = []
     /// How many of them are of the whole block.
     pub shared: u64 = 0
     /// It can make any multiple of this many samples at a time, up to `FRAMES`.
@@ -87,6 +92,15 @@ fn Description.read(mut own: Description, line: str) fails { compile.Failed } {
         "param" => {
             own.params.push(Param.parse(rest)?)
             if own.voices == 0 { own.shared += 1 }
+        },
+        "hears" => {
+            let words = std.text.split(rest, " ")
+            let param = own.param(words[0]) ?? own.shared
+            let input = if words.len() == 2 { count(words[1])? } else { 0 }
+            if param >= own.shared || input == 0 || input > own.inputs {
+                fail compile.Failed { reason: "it is: a param of the whole block, and which input it hears, from 1" }
+            }
+            own.hears.push(Hears { param, input: input - 1 })
         },
         "step" => {
             own.step = count(rest)?
