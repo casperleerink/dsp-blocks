@@ -43,8 +43,11 @@ class Param {
     return this;
   }
   cancelAndHoldAtTime(time) {
-    const value = this.at(Math.ceil(time * RATE - 1e-6));
-    return this.cancelScheduledValues(time).setValueAtTime(value, time);
+    const frame = Math.ceil(time * RATE - 1e-6);
+    const value = this.at(frame);
+    // A ramp that is on its way goes on up to there.
+    const kind = this.events.find((event) => event.frame >= frame)?.kind ?? "set";
+    return this.cancelScheduledValues(time).add(kind, value, time);
   }
   at(frame) {
     const next = this.events.findIndex((event) => event.frame > frame);
@@ -71,7 +74,9 @@ function audio(renderQuantumSize) {
     WebAssembly: { Module: counted("modules", WebAssembly.Module), Instance: counted("copies", WebAssembly.Instance) },
     sampleRate: RATE,
     currentTime: 0,
-    AudioWorkletProcessor: class {},
+    AudioWorkletProcessor: class {
+      port = {};
+    },
     registerProcessor: (name, processor) => processors.set(name, processor),
   });
   const addModule = async (url) => vm.runInContext(await (await fetch(url)).text(), thread);
@@ -88,7 +93,9 @@ globalThis.AudioWorkletNode = class {
     this.parameters = new Map((Processor.parameterDescriptors ?? []).map((param) => [param.name, new Param(param, parameterData[param.name])]));
     for (const setting of Object.keys(parameterData)) assert(this.parameters.has(setting), setting);
     this.processor = new Processor({ processorOptions: structuredClone(processorOptions) });
+    this.port = { postMessage: (data) => this.processor.port.onmessage({ data }) };
   }
+  disconnect() {}
 };
 
 /** What a node makes from the start, until it ends or for so many seconds. `outputs` has the channels of each. */
@@ -283,26 +290,84 @@ test("notes that touch on one voice each begin at their own sample, with no gap"
 });
 
 test("a k-rate setting is one value per call, and unknown lines change nothing", async () => {
-  const block = await load(
-    await made(
-      "rates",
-      ["color red", "param slow k-rate 0 0 1 ratio Slow = 1: or not", "license free", "param quick a-rate 0 0 1 ratio Quick", "start up slow=0.5 quick=1: Is a=b: or c=d?"],
-      "float slow, quick[FRAMES];",
-      "rows.output[0][i] = rows.slow; rows.output[1][i] = rows.quick[i];",
-    ),
+  const path = await made(
+    "rates",
+    ["color red", "param slow k-rate 0 0 1 ratio Slow = 1: or not", "license free", "param quick a-rate 0 0 1 ratio Quick", "start up slow=0.5 quick=1: Is a=b: or c=d?"],
+    "float slow, quick[FRAMES];",
+    "rows.output[0][i] = rows.slow; rows.output[1][i] = rows.quick[i];",
   );
+  const block = await load(path);
   assert.deepEqual(block.params.map(({ name, automationRate, about }) => [name, automationRate, about]), [
     ["slow", "k-rate", "Slow = 1: or not"],
     ["quick", "a-rate", "Quick"],
   ]);
   assert.deepEqual(block.starts, { up: { slow: 0.5, quick: 1 } });
-  const node = block.node();
-  for (const param of node.parameters.values()) param.setValueAtTime(0, 0).linearRampToValueAtTime(1, 0.1);
-  const { sides } = render(node, 0.1);
-  for (let i = 0; i < 4800; i++) {
-    assert.equal(sides[1][i], Math.fround(i / 4800));
-    assert.equal(sides[0][i], sides[1][i - (i % 128)]);
+  for (const quantum of [128, 256]) {
+    const node = (await load(path, audio(quantum))).node();
+    for (const param of node.parameters.values()) param.setValueAtTime(0, 0).linearRampToValueAtTime(1, 0.1);
+    const { sides } = render(node, 0.1);
+    for (let i = 0; i < 4800; i++) {
+      assert.equal(sides[1][i], Math.fround(i / 4800));
+      assert.equal(sides[0][i], sides[1][i - (i % 128)]);
+    }
   }
+});
+
+test("a note that takes a voice leaves what was on its way there, and notes come in order", async () => {
+  const path = await made("glides", ["voices 1", "param freq a-rate 440 5 20000 Hz Pitch"], "float freq[FRAMES];", "rows.output[0][i] = rows.freq[i]; sounds = 1;");
+  const node = (await load(path)).node();
+  node.note({ at: 0, length: 0.2, freq: [[0, 100], [0.2, 200]] });
+  node.note({ at: 0.1, length: 0.1, freq: 300 });
+  assert.throws(() => node.note({ at: 0.05 }), /in order/);
+  const [pitch] = render(node, 0.2).sides;
+  assert.deepEqual([0, 2400, 4799, 4800, 9000].map((i) => Math.round(pitch[i])), [100, 125, 150, 300, 300]);
+});
+
+test("a node that is closed stops and lets go of its memory", async () => {
+  const node = (await load(join(folder, "synth.wasm"))).node();
+  assert(!render(node, 0.01).ended && node.processor.copy);
+  node.close();
+  assert(render(node, 0.01).ended && !node.processor.copy && !node.processor.shared);
+});
+
+/** A block by itself, with a recording of these samples if it plays any. */
+async function bare(name, samples) {
+  const { exports } = (await WebAssembly.instantiate(await readFile(join(folder, `${name}.wasm`)))).instance;
+  if (samples) {
+    const at = exports.samples(1, 32 + samples.length * 4) >>> 0;
+    new Uint32Array(exports.memory.buffer, at, 3).set([at + 32, at + 32, samples.length]);
+    new Float32Array(exports.memory.buffer, at + 12).set([RATE, 440, 1, 0, 0, ...samples]);
+  }
+  return exports;
+}
+
+test("a block can start again and again, with its samples and in the same memory", async () => {
+  const reverb = await bare("reverb");
+  const sampler = await bare("sampler", Array(4800).fill(0.5));
+  for (const block of [reverb, sampler]) {
+    block.prepare(RATE);
+    const { byteLength } = block.memory.buffer;
+    for (let i = 0; i < 5; i++) {
+      const at = block.prepare(RATE) >>> 0;
+      assert.equal(block.memory.buffer.byteLength, byteLength);
+      if (block === reverb) continue;
+      // After the output and six settings: the onset, gate, pitch and velocity of the first voice.
+      const rows = new Float32Array(block.memory.buffer, at, 256 + 10 * 128);
+      [1, 1, 440, 1].forEach((value, row) => rows.fill(value, 256 + (6 + row) * 128, 256 + (7 + row) * 128));
+      block.process();
+      assert(Math.abs(rows[100] - 0.5) < 1e-3);
+    }
+  }
+});
+
+test("a convolution takes no memory while it plays", async () => {
+  const block = await bare("convolution", Array.from({ length: 5 * RATE }, (_, i) => Math.sin(i * i) * 0.01));
+  const at = block.prepare(RATE) >>> 0;
+  const { byteLength } = block.memory.buffer;
+  // Only on the left, so that the middle and the difference both sound.
+  new Float32Array(block.memory.buffer, at + 1024, 128).fill(0.5);
+  for (let i = 0; i < (6 * RATE) / 128; i++) block.process();
+  assert.equal(block.memory.buffer.byteLength, byteLength);
 });
 
 test("a note ends its node once the block says so, or else once it is silent for long", async () => {

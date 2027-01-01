@@ -172,9 +172,13 @@ fn description(s: std.meta.Schema) -> str fails { std.meta.Refused } {
                 1u64
             },
             .Some(.Voices { count, of }) => {
+                if !(std.meta.layout(s, of).repr is .C(_)) { refuse<()>(field.name, "its struct needs @repr(C), as the host finds everything by its place")? }
                 settings.push("voices $count\n")
                 for field in fields(s, of) {
                     let .Some(.Setting(moves)) = kind(s, field.ty) else { fail std.meta.Refused { field: field.name.clone(), reason: "a voice has only settings" } }
+                    if s.fields().any({ shared => shared.name == field.name && kind(s, shared.ty) is .Some(.Setting(_)) }) {
+                        refuse<()>(field.name, "both the block and its voices have a setting of this name")?
+                    }
                     settings.push(setting(field, moves)?)
                 }
                 2u64
@@ -267,7 +271,7 @@ pub struct Of<B> {}
 
 /// Where a block finds itself again, as Blood has no globals: the very last bytes of the stack.
 const RUNNING: u64 = 16
-/// Where it finds its samples, from when they come until it starts.
+/// Where it finds its samples, each time it starts.
 const LOADED: u64 = 24
 
 /// The memory for some samples, as its host fills it.
@@ -292,12 +296,11 @@ pub fn describe<B: Block<R, O>, R: Rows, O: Outputs>(of: Of<B>) -> u32 needs { M
 }
 
 pub fn prepare<B: Block<R, O> + std.Storable, R: Rows + std.Storable, O: Outputs + std.Storable>(of: Of<B>, rate: f32) -> u32 needs { std.Unsafe, Memory } {
+    if running() != 0 { std.hot.box_drop<Running<B, R, O>>(running()) }
     let block: B = Block.new(rate)
-    let loaded = std.ffi.MutPtr.from_raw<u64>(LOADED)
-    if loaded.read() != 0 {
-        let Loaded { floats, count, at } = std.hot.box_into_inner<Loaded>(loaded.read())
-        loaded.write(0)
-        block.load(Samples.new(move floats, count, at))
+    let loaded = std.ffi.MutPtr.from_raw<u64>(LOADED).read()
+    if loaded != 0 {
+        block.load(std.hot.with_box<Loaded, Samples>(loaded) { loaded => Samples.new(loaded.floats.clone(), loaded.count, loaded.at) })
     }
     let shared = Shared { output: Outputs<O>.silent(), rows: Rows<R>.silent() }
     std.ffi.MutPtr.from_raw<u64>(RUNNING).write(std.hot.box_new(Running<B, R, O> { block: std.Box.new(move block), shared: std.Box.new(shared) }))

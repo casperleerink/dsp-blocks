@@ -34,6 +34,6 @@ impl block.Block<Rows> for Block {
             let sound = block.sine(own.phase) + rows.bright[i] * block.sine(2.0 * own.phase)
             for side in 0..2 { output[side][i] = 0.4 * own.level * sound }
         }
-        block.heard(output)
+        own.level > 1e-6
     }
 }

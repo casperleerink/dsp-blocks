@@ -248,6 +248,22 @@ test "a place rings as long as asked and is as loud as any other" {
     }
 }
 
+test "a recording of an impulse response can be shorter than its first sound" {
+    assert impulse.clean(echo(0.001), 1.0).response.len() > 0
+}
+
+test "a response at another rate is as loud" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let steady = sound.Sound { rate: RATE, sides: [Vec.filled(24000, 1.0), Vec.filled(24000, 1.0)] }
+        for rate in [24000u32, 48000, 96000] {
+            let side = Vec.from_fn(rate.to_u64() / 20) { i => 100.0 / rate.to_f32() * (-100.0 * i.to_f32() / rate.to_f32()).exp() }
+            let sum = block.sum(side)
+            let wet = through(room(sound.Sound { rate, sides: [side.clone(), side] })?, [steady.clone()], [("mix", 1.0), ("movement", 0.0)], 0.0)?
+            assert (wet.sides[0][20000] / sum - 1.0).abs() < 1e-3
+        }
+    }
+}
+
 test "a drum rings and never hits the same way twice" {
     provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
         let score = r#"[{"at": 0, "length": 0.1, "freq": 70, "velocity": 0.9}, {"at": 6, "length": 0.1, "freq": 70, "velocity": 0.9}]"#
@@ -363,6 +379,35 @@ test "a loop goes round for as long as a note is held, with no click" {
     }
 }
 
+test "a loop from the very start, which has nothing before it, has no click" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let side = Vec.from_fn(48000) { i => 0.5 * (std.f64.TAU * 220.3 * i.to_f64() / 48000.0).cos().to_f32() }
+        let steepest = 0.5 * std.f32.TAU * 220.3 / RATE.to_f32()
+        for end in [30050.5f32, 48000.0] {
+            let block = sampler([host.Sample { sound: sound.Sound { rate: RATE, sides: [side.clone(), side.clone()] }, loops: [0.0, end] }])?
+            let heard = play(block, r#"[{"at": 0, "length": 3, "freq": 440}]"#, AS_IT_IS, 0.0)?.sides[0].clone()
+            for i in 1000u64..3 * 48000 - 1 { assert (heard[i + 1] - heard[i]).abs() < 1.1 * steepest }
+        }
+    }
+}
+
+test "a sampler plays from just before a frame" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        // So near to frame 1 that the rest rounds to a whole one.
+        let noise = sound.Sound { rate: RATE, sides: [echo(1.0).sides[0][..1001].to_vec(), echo(1.0).sides[1][..1001].to_vec()] }
+        let heard = play(sampler([host.Sample { sound: noise.clone() }])?, r#"[{"at": 0, "length": 1, "freq": 440}]"#, [("vary", 0.0), ("touch", 0.0), ("start", 1.0 / 1001.0)], 0.0)?
+        assert (heard.sides[0][990] - noise.sides[0][991]).abs() < 0.05
+    }
+}
+
+test "recordings that are near in pitch are not takes of one note" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let block = sampler([held(440.0, 0.1, RATE), held(445.0, 0.2, RATE)])?
+        let heard = play(block, r#"[{"at": 0, "length": 0.3, "freq": 440}, {"at": 0.5, "length": 0.3, "freq": 440}]"#, [("vary", 0.0), ("touch", 0.0), ("release", 0.01), ("track", 0.0)], 1.0)?
+        for at in [0.05f32, 0.55] { assert (peak(heard, at, at + 0.2) - 0.1).abs() < 0.01 }
+    }
+}
+
 test "a soft note of a sampler is duller, and a hit rings on after its end" {
     provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
         let both = tones([Tone { hz: 220.0, level: 0.2 }, Tone { hz: 5000.0, level: 0.2 }])
@@ -416,6 +461,18 @@ test "the filter cuts the same clean or analog, but only the ladder warms" {
             let loud = through(filter, [tones([Tone { hz: 200.0, level: 0.5 }])], [("analog", analog), ("drive", 6.0)], 0.0)?
             let overtone = tone(loud, 400.0, 0.25) - tone(loud, 200.0, 0.25)
             assert (overtone > -60.0) == (analog > 0.5)
+        }
+    }
+}
+
+test "a low filter lets out a click that came last, however few samples it makes at a time" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let filter = host.Block.find("filter")?
+        let click = sound.Sound { rate: RATE, sides: [[0.1], [0.1]] }
+        for (analog, cutoff) in [(0.0f32, 20.0f32), (1.0, 40.0)] {
+            let settings = set(filter, [("analog", analog), ("cutoff", cutoff)])?
+            let heard = [render.play(filter, render.Pace { rate: RATE, frames }, [click.clone()], [], settings, .None, 0.1)?[0].peak() for frames in [128u64, 8]]
+            assert heard[0] > 1e-5 && (heard[1] / heard[0] - 1.0).abs() < 0.01
         }
     }
 }
@@ -554,7 +611,11 @@ test "a flute is in tune and slurs only what a player can" {
 
 test "a new block builds and plays in both languages" {
     provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
-        for tone in [compiled("tone.blood", embedded.TEMPLATE_BLOOD)?, compiled("tone.c", embedded.TEMPLATE_C)?] {
+        // The name of a file that the build makes itself is as good as any.
+        let exports = compiled("exports.blood", embedded.TEMPLATE_BLOOD.replace("namespace tone", "namespace exports"))?
+        for tone in [move exports, compiled("tone.c", embedded.TEMPLATE_C)?] {
+            let lengths = [render.play(tone, render.Pace { rate: RATE, frames }, [], [render.Note.single(0.1)], set(tone, [])?, .None, 1.0)?[0].len() for frames in [1u64, 128]]
+            assert (lengths[0].to_i64() - lengths[1].to_i64()).abs() < 128
             for hz in [55.0f32, 220.0, 880.0, 2500.0] {
                 let heard = render.play(tone, render.Pace { rate: RATE }, [], [render.Note.single(1.0)], set(tone, [("freq", hz)])?, .None, 1.0)?[0]
                 assert cents_off(heard, hz.to_f64()).abs() < 3.0

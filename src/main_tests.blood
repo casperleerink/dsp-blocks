@@ -24,3 +24,13 @@ test "a note has one pitch" {
     } catch { compile.Failed { reason } => reason }
     assert said.contains("not both")
 }
+
+test "a note has a time and a length" {
+    for (note, why) in [(r#"{"at": 1e39, "length": 1}"#, "`at` is"), (r#"{"at": 0, "length": 1e39}"#, "`length` must be")] {
+        let said = try {
+            let _ = render.score("[$note]", 1.0)?
+            ""
+        } catch { compile.Failed { reason } => reason }
+        assert said.contains(why)
+    }
+}

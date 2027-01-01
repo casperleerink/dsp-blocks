@@ -27,6 +27,9 @@
 //   const sampler = await loadBlock(context, "sampler.wasm", { samples: "piano.json" });
 //   const bell = await loadBlock(context, "sampler.wasm", { samples: [{ file: buffer, note: "C4", loop: [0.8, 2.1] }] });
 //
+//   // A node that stays holds its memory until you close it.
+//   brass.close();
+//
 //   // A sound to start from, of those that `dsp info synth` shows.
 //   const lead = synth.node({ ...synth.starts.lead, cutoff: 2000 });
 //
@@ -103,7 +106,7 @@ export async function loadBlock(context, url, { samples, ready = samples ? 1 : 4
   };
 
   /**
-   * The block as an AudioWorkletNode, until you disconnect it. Settings left out keep their default.
+   * The block as an AudioWorkletNode, until you `close` it. Settings left out keep their default.
    * With `until`, a time, it ends by itself once nothing can be heard after that. It is silent before
    * the time `from`.
    */
@@ -121,6 +124,10 @@ export async function loadBlock(context, url, { samples, ready = samples ? 1 : 4
       parameterData,
       processorOptions: { from, until },
     });
+    made.close = () => {
+      made.disconnect();
+      made.port.postMessage("close");
+    };
     if (voices > 0) made.note = player(context, made, { params, voice, voices, named, check, settings });
     return made;
   };
@@ -232,6 +239,9 @@ function start(block, recordings, rate) {
 function player(context, node, { params, voice, voices, named, check, settings }) {
   const free = Array(voices).fill(-Infinity);
   let count = 0;
+  let last = 0;
+  // Takes away what comes after, but not what is on its way there.
+  const hold = (param, start) => param.cancelAndHoldAtTime?.(start) ?? param.cancelScheduledValues(start);
   const set = (param, value, start) => {
     if (typeof value === "number") return param.setValueAtTime(value, start);
     param.setValueAtTime(value[0][1], start);
@@ -242,10 +252,12 @@ function player(context, node, { params, voice, voices, named, check, settings }
   return ({ at = context.currentTime, length = 0.2, ...more } = {}) => {
     check(more);
     const start = Math.max(at, context.currentTime);
+    if (start < last) throw new Error(`a note at ${start} s comes after one at ${last} s: give the notes of a node in order`);
+    last = start;
     const number = free.indexOf(Math.min(...free)) + 1;
     free[number - 1] = start + length;
     for (const { name, defaultValue } of voice) {
-      const param = node.parameters.get(named(name, number)).cancelScheduledValues(start);
+      const param = hold(node.parameters.get(named(name, number)), start);
       if (name === "onset") param.setValueAtTime(++count, start);
       else if (name === "gate") param.setValueAtTime(1, start).setValueAtTime(0, start + length);
       else set(param, more[name] ?? settings[name] ?? defaultValue, start);
@@ -253,8 +265,7 @@ function player(context, node, { params, voice, voices, named, check, settings }
     for (const { name, defaultValue } of params) {
       if (name in more) own.add(name);
       if (!own.has(name)) continue;
-      const param = node.parameters.get(name);
-      param.cancelAndHoldAtTime?.(start) ?? param.cancelScheduledValues(start);
+      const param = hold(node.parameters.get(name), start);
       set(param, more[name] ?? settings[name] ?? defaultValue, start);
     }
   };
@@ -362,7 +373,8 @@ function worklet({ name, loads, bytes, outputs, inputsAt, inputs, rows, size, st
   registerProcessor(
     name,
     class extends AudioWorkletProcessor {
-      static parameterDescriptors = rows;
+      // All per sample, as a quantum can have several calls, each with its own value at k-rate.
+      static parameterDescriptors = rows.map((row) => ({ ...row, automationRate: "a-rate" }));
 
       constructor({ processorOptions: { from, until } }) {
         super();
@@ -376,6 +388,10 @@ function worklet({ name, loads, bytes, outputs, inputsAt, inputs, rows, size, st
         // How much is still to be read of what the block made up to where it said it is over.
         this.left = Infinity;
         this.ended = false;
+        this.port.onmessage = () => {
+          this.ended = true;
+          this.copy = this.shared = undefined;
+        };
       }
 
       process(connected, made, settings) {
@@ -427,7 +443,7 @@ function worklet({ name, loads, bytes, outputs, inputsAt, inputs, rows, size, st
           const setting = settings[name];
           if (values === 1) {
             // One per call, so that of its first sample.
-            if (this.filled === 0) memory[at] = setting[0];
+            if (this.filled === 0) memory[at] = setting[start] ?? setting[0];
           } else if (setting.length === 1) memory.fill(setting[0], at, at + count);
           else memory.set(setting.subarray(start, start + count), at);
           at += values;

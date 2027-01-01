@@ -101,8 +101,10 @@ fn run(command: Command) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.s
         .Run { block, arguments, samples: played, out, notes, bpm, hold, seconds, tail, rate, frames } => {
             let block = host.Block.find(block)?
             if played is .Some(path) { block = block.load(samples.read(path)?)? }
+            let bpm = (bpm ?? 60.0).to_f64()
+            require(bpm > 0.0 && bpm.is_finite(), "--bpm must be above 0")?
             let notes: Option<Vec<render.Note>> = if notes is .Some(path) {
-                .Some(render.score(read(path)?, 60.0 / (bpm ?? 60.0))?)
+                .Some(render.score(read(path)?, 60.0 / bpm)?)
             } else {
                 .None
             }

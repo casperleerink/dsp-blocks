@@ -59,7 +59,9 @@ impl block.Block<Rows> for Block {
             if own.chance.next() > 1.0 - seldom { own.sides[side].drifts_to = 18.0 * own.chance.next() }
             for step in 0..rows.frames.to_u64() / STEP { own.sides[side].filter(rows, side, step * STEP, own.rate, mut output[side]) }
         }
-        own.rest.sounds_in([rows.input, output], rows.frames, block.LATE)
+        let analog = rows.analog[rows.frames.to_u64() - STEP] > 0.5
+        let holds = own.sides.any { side => if analog { side.ladder.holds() } else { side.clean.any { filter => filter.holds() } } }
+        own.rest.sounds_in([rows.input, output], rows.frames, block.LATE) || holds
     }
 }
 

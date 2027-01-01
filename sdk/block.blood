@@ -243,6 +243,11 @@ pub fn Tuning.new(hz: f32, resonance: f32, rate: f32) -> Tuning {
 
 pub fn Filter.new() -> Filter { Filter {} }
 
+/// Whether it holds a sound that can still come out. A low cutoff lets go of it slowly.
+pub fn Filter.holds(filter: Filter) -> bool { filter.a.abs().max(filter.b.abs()) > HELD }
+
+const HELD: f32 = 1e-6
+
 @inline
 pub fn Filter.next(mut filter: Filter, x: f32, tuning: Tuning) -> Filtered {
     let high = (x - (tuning.g + tuning.k) * filter.a - filter.b) * tuning.a
@@ -260,6 +265,9 @@ pub fn Filter.next(mut filter: Filter, x: f32, tuning: Tuning) -> Filtered {
 pub struct Ladder { priv four: Ladders = Ladders {} }
 
 pub fn Ladder.new() -> Ladder { Ladder {} }
+
+/// As of a `Filter`.
+pub fn Ladder.holds(ladder: Ladder) -> bool { ladder.four.memory.any { stage => stage.lane(0).abs() > HELD } }
 
 @inline
 pub fn Ladder.next(mut ladder: Ladder, x: f32, tuning: Tuning) -> Filtered {

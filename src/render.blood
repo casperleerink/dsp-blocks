@@ -142,11 +142,11 @@ fn Value.stays(own: Value, at: f32) -> bool {
 struct Setting { name: str, value: std.json.Value }
 
 /// One note of a score: a time, a length, and any setting of the block for this note.
-pub struct Note { at: f32, length: f32, settings: Vec<Setting> = [] }
+pub struct Note { at: f64, length: f64, settings: Vec<Setting> = [] }
 
-pub fn Note.single(length: f32) -> Note { Note { at: 0.0, length } }
+pub fn Note.single(length: f32) -> Note { Note { at: 0.0, length: length.to_f64() } }
 
-pub fn score(text: str, seconds_per_beat: f32) -> Vec<Note> fails { compile.Failed } {
+pub fn score(text: str, seconds_per_beat: f64) -> Vec<Note> fails { compile.Failed } {
     let list = std.json.Value.parse(text) catch { e => fail compile.Failed { reason: "$SCORE: ${e.format_in(std.bytes.of_str(text))}" } }
     let .List { items } = list else { fail compile.Failed { reason: SCORE.clone() } }
     let notes: Vec<Note> = []
@@ -158,20 +158,23 @@ pub fn score(text: str, seconds_per_beat: f32) -> Vec<Note> fails { compile.Fail
 
 const SCORE: str = r#"notes are a list such as [{"at": 0, "length": 0.5, "note": "C4"}]"#
 
+/// In seconds, and far more than a WAV file holds.
+const LATEST: f64 = 1e6
+
 /// Its pitch becomes `freq`.
-fn Note.read(json: std.json.Value, seconds_per_beat: f32) -> Note fails { compile.Failed } {
+fn Note.read(json: std.json.Value, seconds_per_beat: f64) -> Note fails { compile.Failed } {
     let .Object { keys, values } = json else { fail compile.Failed { reason: SCORE.clone() } }
     let note = Note { at: -1.0, length: 0.0 }
     for i in 0..keys.len() {
         match keys[i] {
-            "at" => { note.at = (values[i].as_f64() ?? -1.0).to_f32() * seconds_per_beat },
-            "length" => { note.length = (values[i].as_f64() ?? 0.0).to_f32() * seconds_per_beat },
+            "at" => { note.at = (values[i].as_f64() ?? -1.0) * seconds_per_beat },
+            "length" => { note.length = (values[i].as_f64() ?? 0.0) * seconds_per_beat },
             "note" => note.settings.push(Setting { name: "freq", value: std.json.Value.from_f64(frequency(values[i])?.to_f64()) }),
             name => note.settings.push(Setting { name: name.clone(), value: values[i].clone() }),
         }
     }
-    if note.at < 0.0 { fail compile.Failed { reason: "`at` is the seconds from the start" } }
-    if note.length <= 0.0 { fail compile.Failed { reason: "`length` must be above 0" } }
+    if !(note.at >= 0.0 && note.at <= LATEST) { fail compile.Failed { reason: "`at` is the seconds from the start, at most $LATEST" } }
+    if !(note.length > 0.0 && note.length <= LATEST) { fail compile.Failed { reason: "`length` must be above 0, and at most $LATEST seconds" } }
     if note.settings.count({ setting => setting.name == "freq" }) > 1 { fail compile.Failed { reason: "give `note` or `freq`, not both" } }
     note
 }
@@ -184,8 +187,9 @@ struct Own { param: u64, value: Value }
 struct Heard { voice: u64 = 0, start: u64, end: u64, own: Vec<Own> = [] }
 
 fn Note.heard(own: Note, block: host.Block, rate: u32) -> Heard fails { compile.Failed } {
-    let start = frames(own.at, rate)
-    let heard = Heard { start, end: start + std.num.max(frames(own.length, rate), 1) }
+    let start = frame(own.at, rate)
+    // Rounded as the start of a next note is, so that the two touch.
+    let heard = Heard { start, end: std.num.max(frame(own.at + own.length, rate), start + 1) }
     for setting in own.settings {
         let param = param(block, setting.name)?
         heard.own.push(Own { param, value: Value.json(setting.value, block.description.params[param])? })
@@ -196,8 +200,12 @@ fn Note.heard(own: Note, block: host.Block, rate: u32) -> Heard fails { compile.
 
 fn Heard.sets(own: Heard, param: u64) -> Option<u64> { own.own.find_index({ own => own.param == param }) }
 
-/// What it sets of the whole block.
-fn Heard.shared(own: Heard, block: host.Block) -> Vec<Own> { own.own.filter({ own => own.param < block.description.shared }) }
+/// What it sets of the whole block, in the order of the block.
+fn Heard.shared(own: Heard, block: host.Block) -> Vec<Own> {
+    let shared = own.own.filter({ own => own.param < block.description.shared })
+    shared.sort_by_key({ own => own.param })
+    shared
+}
 
 /// Gives every note the voice that has been free for longest, so the last note can ring out.
 fn hear(notes: Vec<Note>, block: host.Block, rate: u32) -> Vec<Heard> fails { compile.Failed } {
@@ -262,7 +270,9 @@ fn Line.row(own: Line, param: host.Param, shared: Option<Value>, notes: Vec<Hear
     row
 }
 
-pub fn frames(seconds: f32, rate: u32) -> u64 { (seconds * rate.to_f32()).round().to_u64() }
+pub fn frames(seconds: f32, rate: u32) -> u64 { frame(seconds.to_f64(), rate) }
+
+fn frame(seconds: f64, rate: u32) -> u64 { (seconds * rate.to_f64()).round().to_u64() }
 
 /// The frequency of `C4`, `Bb3`, `F#5` or a MIDI number.
 pub fn frequency(note: std.json.Value) -> f32 fails { compile.Failed } {
@@ -313,8 +323,8 @@ enum Length {
 @derive(Copy)
 pub struct Pace { pub rate: u32, pub frames: u64 = host.FRAMES }
 
-/// Runs a block that is as it started. Gives all its outputs.
-fn run(running: host.Running, block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, values: Vec<Option<Value>>, notes: Vec<Heard>, length: Length) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
+/// Runs a block that is as it started, from the frame `from` of its settings and notes. Gives all its outputs.
+fn run(running: host.Running, block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, values: Vec<Option<Value>>, notes: Vec<Heard>, from: u64, length: Length) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
     let Pace { rate, frames } = pace
     let latency = running.latency
     let lines = lines(block, values, notes)
@@ -334,7 +344,7 @@ fn run(running: host.Running, block: host.Block, pace: Pace, inputs: Vec<sound.S
         }
         for line in lines {
             if start > 0 && !line.moves { continue }
-            let row = line.row(description.params[line.param], values[line.param], notes, start, rate)
+            let row = line.row(description.params[line.param], values[line.param], notes, from + start, rate)
             running.set_param(line.param, line.voice, row)
         }
         sounds = running.process(frames)?
@@ -354,7 +364,7 @@ fn run(running: host.Running, block: host.Block, pace: Pace, inputs: Vec<sound.S
     }
     let end = match length {
         .Exact(length) => length + latency,
-        .UntilOver { least, .. } => std.num.max(heard, least + latency),
+        .UntilOver { least, longest } => std.num.min(std.num.max(heard, least + latency), least + latency + longest),
     }
     for sound in mut made {
         sound.resize(end)
@@ -392,9 +402,9 @@ pub fn play(block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, notes: Vec<
     defer running.close()
     if block.description.voices == 1 && inputs.is_empty() { return one_by_one(mut running, block, pace, notes, values, seconds, longest)? }
     let notes = hear(notes, block, rate)?
-    if seconds is .Some(seconds) { return run(running, block, pace, inputs, values, notes, .Exact(frames(seconds, rate)))? }
+    if seconds is .Some(seconds) { return run(running, block, pace, inputs, values, notes, 0, .Exact(frames(seconds, rate)))? }
     let least = notes.fold(length(inputs)) { least, note => std.num.max(least, note.end) }
-    run(running, block, pace, inputs, values, notes, .UntilOver { least, longest })?
+    run(running, block, pace, inputs, values, notes, 0, .UntilOver { least, longest })?
 }
 
 /// That of the longest.
@@ -406,12 +416,12 @@ fn one_by_one(mut running: host.Running, block: host.Block, pace: Pace, notes: V
     let controls = block.description.outputs.map { output => output.control.is_some() }
     let whole = controls.map { _ => sound.Sound.silent(pace.rate, 0) }
     let order = Vec.from_fn(notes.len()) { i => i }
-    order.sort_by_key({ i => frames(notes[i].at, pace.rate) })
+    order.sort_by_key({ i => frame(notes[i].at, pace.rate) })
     for n in 0..order.len() {
         let i = order[n]
         if n > 0 && !running.reset()? { std.mem.replace(mut running, block.start(pace.rate)?).close() }
         let made = alone(running, block, pace, notes[i], values, longest) catch { e => fail e.at("note ${i + 1}") }
-        let at = frames(notes[i].at, pace.rate)
+        let at = frame(notes[i].at, pace.rate)
         for n in 0..whole.len() { if controls[n] { whole[n].follow(made[n], at) } else { whole[n].add(made[n], at, 1.0) } }
     }
     let length = if seconds is .Some(seconds) { frames(seconds, pace.rate) } else { length(whole) }
@@ -420,13 +430,14 @@ fn one_by_one(mut running: host.Running, block: host.Block, pace: Pace, notes: V
 }
 
 fn alone(running: host.Running, block: host.Block, pace: Pace, note: Note, values: Vec<Option<Value>>, longest: u64) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
-    let notes = hear([Note { at: 0.0, length: note.length, settings: note.settings.clone() }], block, pace.rate)?
-    let made = run(running, block, pace, [], values, notes, .UntilOver { least: notes[0].end, longest })?
+    let notes = hear([note.clone()], block, pace.rate)?
+    let length = notes[0].end - notes[0].start
+    let made = run(running, block, pace, [], values, notes, notes[0].start, .UntilOver { least: length, longest })?
     let outputs = block.description.outputs
     let end = 0u64
     for n in 0..made.len() { if outputs[n].control.is_none() { end = std.num.max(end, made[n].end(QUIET)) } }
     // A control can go on while nothing is heard.
-    for n in 0..made.len() { made[n].resize(if outputs[n].control.is_none() { end } else { std.num.max(end, notes[0].end) }) }
+    for n in 0..made.len() { made[n].resize(if outputs[n].control.is_none() { end } else { std.num.max(end, length) }) }
     made
 }
 

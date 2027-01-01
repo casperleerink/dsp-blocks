@@ -81,6 +81,8 @@ impl block.Block<Rows> for Block {
         for side in 0..2 {
             response[side] = block.resample(samples.side(0, side), samples.all[0].rate, own.rate)
             response[side].truncate((LONGEST * own.rate).to_u64())
+            // With more samples per second there are more to add up, which is not to make it louder.
+            for x in mut response[side] { x *= samples.all[0].rate / own.rate }
         }
         own.length = response[0].len()
         for part in 0..SHORTS { own.early.hear(ears(response, part * block.FRAMES, own.rate)) }
@@ -245,7 +247,7 @@ struct Long {
     heard: [Vec<f32>; 4]
 }
 
-enum Past { Silent, Sounds(block.Spectrum) }
+struct Past { sounds: bool = false, spectrum: block.Spectrum = block.Spectrum.new(BINS) }
 
 fn four_steps() -> [Vec<f32>; 4] {
     [Vec.filled(STEP, 0.0), Vec.filled(STEP, 0.0), Vec.filled(STEP, 0.0), Vec.filled(STEP, 0.0)]
@@ -283,13 +285,8 @@ fn Long.work(mut own: Long) {
     if own.phase == 0 {
         own.now = (own.now + 1) % own.past.len()
         for n in 0..2 {
-            if silent(own.signals[n]) {
-                own.past[own.now][n] = .Silent
-            } else {
-                let spectrum = block.Spectrum.new(BINS)
-                own.fft.forward(own.signals[n], [], mut spectrum)
-                own.past[own.now][n] = .Sounds(spectrum)
-            }
+            own.past[own.now][n].sounds = !silent(own.signals[n])
+            if own.past[own.now][n].sounds { own.fft.forward(own.signals[n], [], mut own.past[own.now][n].spectrum) }
             own.signals[n].copy_within(0, STEP, STEP)
         }
         for sum in mut own.sums { sum.clear() }
@@ -309,8 +306,8 @@ fn Long.work(mut own: Long) {
 fn Long.add(mut own: Long, step: u64, past: u64) {
     if own.response[step].is_empty() { return }
     for route in PARTS {
-        if own.past[past][route.signal] is .Sounds(signal) {
-            block.multiply_add(mut own.sums[route.out], signal, own.response[step][route.filter], route.sign)
+        if own.past[past][route.signal].sounds {
+            block.multiply_add(mut own.sums[route.out], own.past[past][route.signal].spectrum, own.response[step][route.filter], route.sign)
         }
     }
 }
@@ -332,5 +329,5 @@ fn Long.hear(mut own: Long, parts: [Vec<f32>; 4]) {
     }
     for spectrum in mut spectra { spectrum = block.Spectrum { re: spectrum.re.slice(0, bins), im: spectrum.im.slice(0, bins) } }
     own.response.push(spectra)
-    own.past.push([.Silent, .Silent])
+    own.past.push([Past {}, Past {}])
 }

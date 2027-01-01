@@ -28,7 +28,7 @@ pub struct Cleaned { pub response: sound.Sound, pub found: str }
 pub fn clean(recording: sound.Sound, stretch: f32) -> Cleaned {
     let rate = recording.rate.to_f32()
     let response = trim(recording)
-    let first = frames(0.005, rate)
+    let first = std.num.min(frames(0.005, rate), response.len())
     let clear = db(energy(response, 0, first) / energy(response, first, response.len()).max(1e-20))
     let mono = std.slice.eq(response.sides[0], response.sides[1])
     if mono { widen(mut response) }

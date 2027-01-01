@@ -115,17 +115,19 @@ fn Block.strike(mut own: Block, rows: Rows, voice: u64, i: u64) {
     })
 }
 
-/// The recording that is nearest to a note, and of those the one that has not been played for longest.
+/// The recording that is nearest to a note in pitch, of those the nearest in velocity, and of those the
+/// one that has not been played for longest.
 fn Block.nearest(own: Block, freq: f32, velocity: f32) -> u64 {
-    let (best, least) = (0u64, std.f32.MAX)
-    for n in 0..own.played.len() {
-        let sample = own.tape.samples.all[n]
-        // In whole semitones, of which the velocity is always less than one.
-        let far = (12.0 * (freq / sample.freq).log2()).abs().round() + 0.5 * (velocity - sample.velocity).abs()
-        if far < least || far == least && own.played[n] < own.played[best] {
-            best = n
-            least = far
+    let all = own.tape.samples.all.view_of()
+    let best = 0u64
+    for n in 1..all.len {
+        let nearer = if all[n].freq != all[best].freq {
+            (freq / all[n].freq).log2().abs() < (freq / all[best].freq).log2().abs()
+        } else {
+            let (far, least) = ((velocity - all[n].velocity).abs(), (velocity - all[best].velocity).abs())
+            far < least || far == least && own.played[n] < own.played[best]
         }
+        if nearer { best = n }
     }
     best
 }
@@ -240,8 +242,10 @@ fn Kernel.new(n: u64) -> Kernel {
 
 /// Nothing is before the start of a sound or after its end.
 fn Kernel.read(own: Kernel, sound: [f32], first: i64, between: f32) -> f32 {
-    let row = (between * PHASES.to_f32()).to_u64() * own.taps
-    let along = (between * PHASES.to_f32()).fract()
+    // Just before a frame, `between` can round to 1.
+    let phase = std.num.min((between * PHASES.to_f32()).to_u64(), PHASES - 1)
+    let row = phase * own.taps
+    let along = between * PHASES.to_f32() - phase.to_f32()
     let (a, b) = (own.rows[row..row + own.taps], own.rows[row + own.taps..row + 2 * own.taps])
     let last = first + own.taps.to_i64()
     if first >= 0 && last <= sound.len.to_i64() { return between_rows(sound[first.to_u64()..last.to_u64()], a, b, along) }
@@ -269,7 +273,8 @@ fn between_rows(sound: [f32], a: [f32], b: [f32], along: f32) -> f32 {
 const FADE: f32 = 0.05
 
 /// What is heard around the end of a loop, in place of the recording there, so that going round has no
-/// click. After the end it goes on as the loop does.
+/// click. After the end it goes on as the loop does. Nothing is before a loop from the very start, so the
+/// end of that bends to meet it.
 struct Seam { start: i64 = 0, end: f64 = 0.0, length: f64 = 0.0, sides: [Vec<f32>; 2] = [[], []] }
 
 fn Seam.new(samples: block.Samples, n: u64) -> Seam {
@@ -277,7 +282,7 @@ fn Seam.new(samples: block.Samples, n: u64) -> Seam {
     let (from, to) = (sample.loops[0].to_f64(), meeting(samples, n))
     if to == 0.0 { return Seam {} }
     let length = to - from
-    let fade = (FADE * sample.rate).to_f64().min(from).min(length / 2.0)
+    let fade = (FADE * sample.rate).to_f64().min(if from == 0.0 { length } else { from }).min(length / 2.0)
     let start = (to - fade).floor().to_i64() - 2 * REACH.to_i64()
     let count = (to.ceil().to_i64() - start).to_u64() + 2 * REACH + 4
     let sides = [Vec.new<f32>(), Vec.new<f32>()]
@@ -293,6 +298,8 @@ fn Seam.new(samples: block.Samples, n: u64) -> Seam {
         }
         // Two sounds that are alike add up to more than two that are not.
         let alike = (both / (own * before).sqrt().max(1e-9)).clamp(0.0, 1.0)
+        let last = std.num.min(to.to_u64(), sample.frames - 1)
+        let gap = sound[0] - sound[last] - (sound[last] - sound[last - 1]) * (to - last.to_f64()).to_f32()
         for i in 0..count {
             let at = (start + i.to_i64()).to_f64()
             let heard = if at - length > to - fade {
@@ -300,6 +307,8 @@ fn Seam.new(samples: block.Samples, n: u64) -> Seam {
                 cubic(sides[side], at - length - start.to_f64())
             } else if at >= to {
                 cubic(sound, at - length)
+            } else if at > to - fade && from == 0.0 {
+                cubic(sound, at) + gap * ((at - to + fade) / fade).to_f32()
             } else if at > to - fade {
                 let (sin, cos) = (((at - to + fade) / fade).to_f32() * std.f32.HALF_PI).sin_cos()
                 (cubic(sound, at) * cos + cubic(sound, at - length) * sin) / (1.0 + 2.0 * sin * cos * alike).sqrt()
@@ -352,7 +361,7 @@ fn Seam.around(own: Seam, at: f64) -> f64 {
     own.end - own.length + (at - own.end).rem_euclid(own.length)
 }
 
-/// A sound between two of its frames, and exactly itself at one.
+/// A sound between two of its frames, and exactly itself at one. Before its first is the same again.
 fn cubic(sound: [f32], at: f64) -> f32 {
     let whole = at.floor()
     let t = (at - whole).to_f32()
@@ -361,6 +370,7 @@ fn cubic(sound: [f32], at: f64) -> f32 {
     let sum = 0.0f32
     for i in 0..4 {
         let from = whole.to_i64() - 1 + i.to_i64()
+        if whole >= 0.0 { from = std.num.max(from, 0) }
         if from >= 0 && from < sound.len.to_i64() { sum += sound[from.to_u64()] * shares[i] }
     }
     sum

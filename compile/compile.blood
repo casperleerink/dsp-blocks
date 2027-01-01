@@ -38,11 +38,14 @@ fn blood(source: str, work: str, out: str) needs { std.sys.Fs, std.sys.Process }
         std.sys.write_text("$work/workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"block\", \"source\"]\n}\n")?
         std.sys.write_text("$work/source/package.blood", MANIFEST)?
         std.sys.write_text("$work/source/exports.blood", std.text.replace(EXPORTS, "NAME", name))?
-        let _ = std.sys.Fs.copy_file(source, "$work/source/$name.blood")?
+        let _ = std.sys.Fs.copy_file(source, "$work/$COPY")?
     } catch { e => fail Failed { reason: "$e" } }
-    run("blood", ["build", "source", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "block.wasm"], work)?
+    run("blood", ["build", "source", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "block.wasm"], work) catch { e => fail Failed { reason: std.text.replace(e.reason, COPY, source) } }
     std.sys.Fs.rename("$work/block.wasm", out) catch { e => fail Failed { reason: "$e" } }
 }
+
+/// Where the source goes, whatever its name is, so that it is never one of the files next to it.
+const COPY: str = "source/block_source.blood"
 
 const MANIFEST: str = """
     Package {

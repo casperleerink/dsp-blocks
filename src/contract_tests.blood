@@ -93,6 +93,51 @@ test "a description that is wrong is refused, and says where" {
     }
 }
 
+const KEYS: str = """
+    namespace keys
+
+    /// Its voices.
+    REPR @derive(Copy)
+    pub struct Key {
+        @block.Rows(default: "440", min: "5", max: "20000", unit: "Hz", about: "Pitch")
+        pub freq: [f32; 128]
+    }
+
+    /// Keys.
+    @repr(C) @derive(Copy, block.Rows)
+    pub struct Rows {
+        /// Of all
+        @block.Rows(default: "1", min: "0", max: "9", unit: "Hz")
+        pub SHARED: f32
+        pub voices: [Key; 2]
+    }
+
+    pub struct Block {}
+
+    impl block.Block<Rows> for Block {
+        fn new(rate: f32) -> Block { Block {} }
+        fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool { false }
+    }
+    """
+
+fn unbuilt(repr: str, shared: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, wasm.Wasmtime } fails { std.sys.IoError } {
+    try {
+        let _ = render_tests.compiled("keys.blood", KEYS.replace("REPR", repr).replace("SHARED", shared))?
+        ""
+    } catch {
+        compile.Failed { reason } => reason,
+        _ => ?,
+    }
+}
+
+test "a voice that a host cannot find its way in is refused" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        assert unbuilt("@repr(C)", "speed")? == ""
+        assert unbuilt("@repr(C)", "freq")?.contains("both the block and its voices have a setting of this name")
+        assert unbuilt("", "speed")?.contains("its struct needs @repr(C)")
+    }
+}
+
 /// The frame of the loudest sample.
 fn loudest(side: [f32]) -> u64 {
     let most = 0u64
@@ -177,6 +222,34 @@ test "notes that touch on one voice each begin at their own sample, with no gap"
             if i >= 487 && i < 7 + 20 * 480 { assert heard.sides[1][i] == 2.0 }
         }
         assert heard.sides[1][heard.len() - 1] == 1.0
+    }
+}
+
+test "notes that touch in beats touch in samples" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let notes = [r#"{"at": AT, "length": 0.25, "freq": 100}"#.replace("AT", "${n.to_f32() / 4.0}") for n in 0..400]
+        let score = render.score("[${std.text.join(notes, ",")}]", 60.0 / 123.0)?
+        let heard = render.play(probe()?, render.Pace { rate: RATE }, [], score, Vec.filled(3, .None), .None, 0.0)?[0]
+        assert heard.sides[1].all { held => held == 1.0 }
+    }
+}
+
+test "notes of a chord agree on the settings of the block in any order" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "param a k-rate 0 0 9 m A\nparam b k-rate 0 0 9 m B\nvoices 2\nparam gate a-rate 0 0 1 on Held\n"
+        let block = made(text, "float a, b; float gate[2][FRAMES];", "return 0;")?
+        let _ = render_tests.play(block, r#"[{"at": 0, "length": 1, "a": 1, "b": 2}, {"at": 0, "length": 1, "b": 2, "a": 1}]"#, [], 0.0)?
+    }
+}
+
+test "a setting of a whole run goes on from note to note, and that of a note starts with it" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let text = "param level a-rate 0 0 1 ratio Level\nvoices 1\nparam gate a-rate 0 0 1 on Held\n"
+        let block = made(text, "float level[FRAMES], gate[FRAMES];", "rows.output[0][i] = rows.level[i] * rows.gate[i]; return 0;")?
+        let notes = render.score(r#"[{"at": 0.25, "length": 0.1}, {"at": 0.5, "length": 0.1}, {"at": 0.75, "length": 0.1, "level": [[0, 0], [0.1, 1]]}]"#, 1.0)?
+        let rises = render.Value.Points([render.Point { time: 0.0, value: 0.0 }, render.Point { time: 1.0, value: 1.0 }])
+        let heard = render.play(block, render.Pace { rate: RATE }, [], notes, [.Some(rises), .None], .None, 0.0)?[0]
+        for (time, level) in [(0.3f32, 0.3f32), (0.55, 0.55), (0.8, 0.5)] { assert (heard.sides[0][render.frames(time, RATE)] - level).abs() < 1e-4 }
     }
 }
 
@@ -364,6 +437,7 @@ test "a block is over once it says so, or else once it is silent for long" {
         // One that cannot know, and one that never ends.
         assert length("rows.output[0][i] = now < 1000; return 1;")? == 1000
         assert length("rows.output[0][i] = 1; return 1;")? == 20 * 48000
+        assert render.play(made("", "", "rows.output[0][i] = 1; return 1;")?, render.Pace { rate: RATE }, [], [], [], .None, 0.01)?[0].len() == 480
         // Another sound can go on after the first, but a control is not heard.
         let rings = made("output wet Wet\ncontrol level k-rate 0 1 ratio Level\n", "float wet[2][FRAMES], level;", "rows.level = 1; rows.wet[1][i] = now < 1000; return 1;")?
         assert render.play(rings, render.Pace { rate: RATE }, [], [], [], .None, 20.0)?[0].len() == 1000

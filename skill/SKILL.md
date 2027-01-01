@@ -47,7 +47,7 @@ Write a script that makes the notes, not the JSON by hand:
  {"at": 1, "length": 0.5, "freq": [[0, 110], [0.1, 131]]}]
 ```
 
-`at` and `length` are seconds, or beats with `--bpm`. A list of `[seconds, value]` moves a value from the start of the note, here a slide. A note can set any setting of its block the same way, for itself only. What all notes share goes on the command line, also `freq` and `velocity`. To try a sound, leave out `--notes`: `dsp run horn freq=110 --hold 2 -o try.wav`.
+`at` and `length` are seconds, or beats with `--bpm`. A list of `[seconds, value]` moves a value from the start of the note, here a slide. A note can set any setting of its block the same way. Those under `Its notes` in `dsp info` are for itself only. The others are of the whole block: with more than one voice they also change the notes that still sound, until the next note starts. What all notes share goes on the command line, also `freq` and `velocity`. To try a sound, leave out `--notes`: `dsp run horn freq=110 --hold 2 -o try.wav`.
 
 A syllable for `throat`, here "bao" that swells and closes. Vary the vowels, lengths and pushes: the same syllable twice sounds like a machine.
 
@@ -127,7 +127,7 @@ To play recordings, a wavetable or anything else that is too big to compute, add
 To get right:
 
 - A setting that is read once per call is `k-rate`: `f32` in Blood, `float` in C. One that moves within it is `a-rate`: a row of 128.
-- `process` gives whether it still sounds. `false` too early cuts its tail, so give `block.heard(output)` for an instrument, of each sound it makes, and for an effect with a delay `Rest`. In C, 1 is safe if you cannot know.
+- `process` gives whether it still sounds. `false` too early cuts its tail, so give whether what makes the sound is still going, as `own.level > 1e-6` for an instrument, and for an effect with a delay `Rest`. Only whether the output is heard is not enough: every wave passes through 0. In C, 1 is safe if you cannot know.
 - Start a note where `onset` changes, not where `gate` rises: notes can touch.
 - To be quick under a finger, a block makes fewer samples at a time: `frames` in Blood, `step` and `process_frames` in C, as in the new block. Then never go past `frames` in a row. Without it, it is always 128, which is fine for most. `dsp run growl --frames 32` plays it that way.
 - `reset` lets the next note play on the same copy, so that fast notes never wait for a new one. Put back everything that `process` changes: `dsp build` checks it.
