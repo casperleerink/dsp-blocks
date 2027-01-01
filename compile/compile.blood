@@ -14,7 +14,7 @@ pub const SDK: [str; 4] = ["package.blood", "rows.blood", "block.blood", "block.
 pub fn block(source: str, sdk: [File], work: str, out: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
     try {
         std.sys.Fs.make_dir_all("$work/block")?
-        for file in sdk { std.sys.Fs.write("$work/block/${file.name}", std.bytes.of_str(file.text))? }
+        for file in sdk { std.sys.write_text("$work/block/${file.name}", file.text)? }
     } catch { e => fail Failed { reason: "$e" } }
     match std.path.extension(source) ?? "" {
         "blood" => blood(source, work, out)?,
@@ -35,9 +35,9 @@ fn blood(source: str, work: str, out: str) needs { std.sys.Fs, std.sys.Process }
     let name = name(source)
     try {
         std.sys.Fs.make_dir_all("$work/source")?
-        write("$work/workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"block\", \"source\"]\n}\n")?
-        write("$work/source/package.blood", MANIFEST)?
-        write("$work/source/exports.blood", std.text.replace(EXPORTS, "NAME", name))?
+        std.sys.write_text("$work/workspace.blood", "Workspace {\n    toolchain: \"0.0.23\"\n    members: [\"block\", \"source\"]\n}\n")?
+        std.sys.write_text("$work/source/package.blood", MANIFEST)?
+        std.sys.write_text("$work/source/exports.blood", std.text.replace(EXPORTS, "NAME", name))?
         let _ = std.sys.Fs.copy_file(source, "$work/source/$name.blood")?
     } catch { e => fail Failed { reason: "$e" } }
     run("blood", ["build", "source", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "block.wasm"], work)?
@@ -84,10 +84,6 @@ fn c(source: str, work: str, out: str) needs { std.sys.Process } fails { Failed 
         "--target=wasm32", "-O3", "-ffast-math", "-msimd128", "-mbulk-memory", "-nostdlib", "-Wall",
         "-Wl,--no-entry", "-I", "$work/block", source.clone(), "-o", out.clone(),
     ], "")?
-}
-
-fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
 fn run(program: str, args: [str], cwd: str) needs { std.sys.Process } fails { Failed } {

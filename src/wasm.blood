@@ -111,9 +111,9 @@ pub fn Running.close(move own: Running) needs { Wasmtime } {
     Wasmtime.delete_store(store)
 }
 
-pub fn Running.exports(own: Running, name: str) -> bool needs { Wasmtime } {
-    let export = Export {}
-    Wasmtime.export(own.context, own.instance, name, mut export)
+/// A function that a block can leave out.
+pub fn Running.optional(own: Running, name: str) -> Option<Item> needs { Wasmtime } fails { compile.Failed } {
+    if Wasmtime.export(own.context, own.instance, name, mut Export {}) { .Some(own.function(name)?) } else { .None }
 }
 
 pub fn Running.function(own: Running, name: str) -> Item needs { Wasmtime } fails { compile.Failed } {

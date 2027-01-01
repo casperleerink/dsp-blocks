@@ -78,11 +78,8 @@ fn Description.read(mut own: Description, line: str) fails { compile.Failed } {
             if rest.is_empty() { fail compile.Failed { reason: "samples are: about" } }
             own.samples = rest
         },
-        "output" | "control" => {
-            let output = if line[..space] == "output" { Output.parse(rest)? } else { Output.parse_control(rest)? }
-            if own.output(output.name) is .Some(_) { fail compile.Failed { reason: "it has an output `${output.name}` already" } }
-            own.outputs.push(output)
-        },
+        "output" => own.add(Output.parse(rest)?)?,
+        "control" => own.add(Output.parse_control(rest)?)?,
         "voices" => {
             if own.voices > 0 { fail compile.Failed { reason: "it has voices already" } }
             own.voices = count(rest)?
@@ -99,6 +96,11 @@ fn Description.read(mut own: Description, line: str) fails { compile.Failed } {
         // From a later version of the contract. No such line changes where anything is.
         _ => {},
     }
+}
+
+fn Description.add(mut own: Description, move output: Output) fails { compile.Failed } {
+    if own.output(output.name) is .Some(_) { fail compile.Failed { reason: "it has an output `${output.name}` already" } }
+    own.outputs.push(move output)
 }
 
 fn count(text: str) -> u64 fails { compile.Failed } {
@@ -165,6 +167,9 @@ fn values(rate: str) -> u64 fails { compile.Failed } {
         _ => fail compile.Failed { reason: "the rate is a-rate or k-rate, not `$rate`" },
     }
 }
+
+/// The rate at which there are so many per call.
+pub fn rate(values: u64) -> str { if values == FRAMES { "a-rate" } else { "k-rate" } }
 
 /// `name setting=1 other=2: what it is like`
 fn Start.parse(text: str) -> Start fails { compile.Failed } {
@@ -287,6 +292,7 @@ pub fn list() -> Vec<(Block, bool)> needs { std.sys.Fs, wasm.Wasmtime } fails { 
 /// One running copy of a block, with its own memory.
 pub linear struct Running {
     priv wasm: wasm.Running
+    priv description: Description
     priv process: wasm.Item
     /// Only of a block with a `step` under `FRAMES`.
     priv process_frames: Option<wasm.Item>
@@ -307,7 +313,7 @@ pub fn Block.start(own: Block, rate: u32) -> Running needs { wasm.Wasmtime } fai
     }
     let process = running.function("process")?
     let process_frames: Option<wasm.Item> = if own.description.step < FRAMES { .Some(running.function("process_frames")?) } else { .None }
-    let reset: Option<wasm.Item> = if running.exports("reset") { .Some(running.function("reset")?) } else { .None }
+    let reset = running.optional("reset")?
     let prepare = running.function("prepare")?
     let at = (running.call(prepare, [wasm.Value.number(rate.to_f32())]) catch { e =>
         fail e.at(if own.samples.is_empty() { "its `prepare`" } else { "its `prepare`, where it takes its samples (`load` in Blood)" })
@@ -316,9 +322,9 @@ pub fn Block.start(own: Block, rate: u32) -> Running needs { wasm.Wasmtime } fai
     if at + own.description.size() * 4 > running.memory_size() {
         fail compile.Failed { reason: "`prepare` points outside its memory" }
     }
-    let latency = if running.exports("latency") { running.call(running.function("latency")?, [])?.to_i32() } else { 0 }
+    let latency = if running.optional("latency")? is .Some(latency) { running.call(latency, [])?.to_i32() } else { 0 }
     if latency < 0 { fail compile.Failed { reason: "its `latency` is $latency samples" } }
-    Running { wasm: move running, process, process_frames, reset, at, latency: latency.to_u64() }
+    Running { wasm: move running, description: own.description.clone(), process, process_frames, reset, at, latency: latency.to_u64() }
 }
 
 /// How many bytes a `struct sample` of the contract takes.
@@ -353,18 +359,19 @@ fn give(running: wasm.Running, samples: Vec<Sample>) needs { wasm.Wasmtime } fai
 
 /// Whether it runs as the contract says.
 pub fn Block.check(own: Block) needs { wasm.Wasmtime } fails { compile.Failed } {
-    let own = own.clone().tried()?
-    let running = own.start(48000)?
+    let block = own.clone().tried()?
+    let running = block.start(48000)?
     defer running.close()
-    let first = running.sample(own.description)?
-    if running.reset()? && running.sample(own.description)? != first {
+    let first = running.sample()?
+    if running.reset()? && running.sample()? != first {
         fail compile.Failed { reason: "after its `reset` it does not sound as it did after `prepare`" }
     }
     let _ = running.process(own.description.step)?
 }
 
 /// A second of its sound, with a note and noise that stop halfway.
-fn Running.sample(own: Running, description: Description) -> Vec<u32> needs { wasm.Wasmtime } fails { compile.Failed } {
+fn Running.sample(own: Running) -> Vec<u32> needs { wasm.Wasmtime } fails { compile.Failed } {
+    let description = own.description
     let noise = block.Noise.new(1)
     let sample: Vec<u32> = []
     for call in 0..376 {
@@ -372,18 +379,18 @@ fn Running.sample(own: Running, description: Description) -> Vec<u32> needs { wa
         for input in 0..description.inputs { for side in 0..2 {
             let row = [0.0f32; 128]
             if sounds { for x in mut row { x = 0.5 * noise.next() } }
-            own.set_input(description, input, side, row)
+            own.set_input(input, side, row)
         } }
         for index in 0..description.params.len() {
             let param = description.params[index]
             let value = if !description.plays(index) { param.default } else if param.name == "gate" && !sounds { 0.0 } else { 1.0 }
             for voice in 0..(if index < description.shared { 1 } else { description.voices }) {
-                own.set_param(description, index, voice, [value; 128])
+                own.set_param(index, voice, [value; 128])
             }
         }
         let _ = own.process(FRAMES)?
         for output in 0..description.outputs.len() {
-            for side in own.output(description, output) { for x in side { sample.push(x.to_bits()) } }
+            for side in own.output(output) { for x in side { sample.push(x.to_bits()) } }
         }
     }
     sample
@@ -394,13 +401,13 @@ pub fn Running.close(move own: Running) needs { wasm.Wasmtime } {
     wasm.close()
 }
 
-pub fn Running.set_input(own: Running, description: Description, input: u64, side: u64, values: [f32; 128]) needs { wasm.Wasmtime } {
-    own.wasm.write(own.at + (description.input_place(input) + side * FRAMES) * 4, values)
+pub fn Running.set_input(own: Running, input: u64, side: u64, values: [f32; 128]) needs { wasm.Wasmtime } {
+    own.wasm.write(own.at + (own.description.input_place(input) + side * FRAMES) * 4, values)
 }
 
 /// `voice` is 0 for a setting of the whole block. The block may count on it to stay.
-pub fn Running.set_param(own: Running, description: Description, param: u64, voice: u64, values: [f32; 128]) needs { wasm.Wasmtime } {
-    own.wasm.write(own.at + description.place(param, voice) * 4, values[..description.params[param].values])
+pub fn Running.set_param(own: Running, param: u64, voice: u64, values: [f32; 128]) needs { wasm.Wasmtime } {
+    own.wasm.write(own.at + own.description.place(param, voice) * 4, values[..own.description.params[param].values])
 }
 
 /// Goes back to how it started, for another note. Gives whether it can. What was set stays.
@@ -419,10 +426,10 @@ pub fn Running.process(own: Running, frames: u64) -> bool needs { wasm.Wasmtime 
 }
 
 /// The rows of an output. Both sides of a control are the same.
-pub fn Running.output(own: Running, description: Description, output: u64) -> [[f32; 128]; 2] needs { wasm.Wasmtime } {
-    let at = own.at + description.output_place(output) * 4
+pub fn Running.output(own: Running, output: u64) -> [[f32; 128]; 2] needs { wasm.Wasmtime } {
+    let at = own.at + own.description.output_place(output) * 4
     let sides = [[0.0f32; 128]; 2]
-    if description.outputs[output].control is .Some(control) {
+    if own.description.outputs[output].control is .Some(control) {
         own.wasm.read(at, mut sides[0][..control.values])
         if control.values == 1 { sides[0] = [sides[0][0]; 128] }
         sides[1] = sides[0]

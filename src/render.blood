@@ -163,6 +163,9 @@ fn Note.heard(own: Note, block: host.Block, rate: u32) -> Heard fails { compile.
 
 fn Heard.sets(own: Heard, param: u64) -> Option<u64> { own.own.find_index({ own => own.param == param }) }
 
+/// What it sets of the whole block.
+fn Heard.shared(own: Heard, block: host.Block) -> Vec<Own> { own.own.filter({ own => own.param < block.description.shared }) }
+
 /// Gives every note the voice that has been free for longest, so the last note can ring out.
 fn hear(notes: Vec<Note>, block: host.Block, rate: u32) -> Vec<Heard> fails { compile.Failed } {
     let description = block.description
@@ -173,8 +176,7 @@ fn hear(notes: Vec<Note>, block: host.Block, rate: u32) -> Vec<Heard> fails { co
     let free = Vec.filled(voices, 0u64)
     for i in 0..heard.len() {
         let time = measure.fixed(heard[i].start.to_f32() / rate.to_f32(), 2)
-        if i > 0 && heard[i].start == heard[i - 1].start
-            && heard[i].own.filter({ own => own.param < description.shared }) != heard[i - 1].own.filter({ own => own.param < description.shared }) {
+        if i > 0 && heard[i].start == heard[i - 1].start && heard[i].shared(block) != heard[i - 1].shared(block) {
             fail compile.Failed { reason: "notes that start together at $time s have other settings: put them in two runs" }
         }
         let first = 0u64
@@ -294,32 +296,27 @@ fn run(running: host.Running, block: host.Block, pace: Pace, inputs: Vec<sound.S
                 let row = [0.0f32; 128]
                 let samples = inputs[index].sides[side].view_of()
                 let _ = std.slice.copy_from(mut row, samples[std.num.min(start, samples.len)..])
-                running.set_input(description, index, side, row)
+                running.set_input(index, side, row)
             }
         }
         for line in lines {
             if start > 0 && !line.moves { continue }
             let row = line.row(description.params[line.param], values[line.param], notes, start, rate)
-            running.set_param(description, line.param, line.voice, row)
+            running.set_param(line.param, line.voice, row)
         }
         sounds = running.process(frames)?
         for index in 0..made.len() {
-            let output = running.output(description, index)
-            for i in 0..frames {
-                if !(output[0][i] + output[1][i]).is_finite() {
+            let output = running.output(index)
+            let control = description.outputs[index].control
+            for i in 0..frames { for side in 0..2 {
+                let x = output[side][i]
+                if !x.is_finite() {
                     let time = measure.fixed((start + i).to_f32() / rate.to_f32(), 3)
                     fail compile.Failed { reason: "`${block.name}` gives a value that is not a number at $time s" }
                 }
-                for side in 0..2 {
-                    let x = output[side][i]
-                    if description.outputs[index].control is .Some(control) {
-                        made[index].sides[side].push(x.clamp(control.min, control.max))
-                    } else {
-                        made[index].sides[side].push(x)
-                        if x.abs() > QUIET { heard = std.num.max(heard, start + i + 1) }
-                    }
-                }
-            }
+                if control.is_none() && x.abs() > QUIET { heard = std.num.max(heard, start + i + 1) }
+                made[index].sides[side].push(if control is .Some(control) { x.clamp(control.min, control.max) } else { x })
+            } }
         }
     }
     let end = match length {
@@ -353,41 +350,43 @@ pub fn play(block: host.Block, pace: Pace, inputs: Vec<sound.Sound>, notes: Vec<
     let longest = frames(tail, rate)
     let running = block.start(rate)?
     defer running.close()
-    // An instrument with one voice plays each note by itself, from how it started.
-    if block.description.voices == 1 && inputs.is_empty() {
-        let outputs = block.description.outputs
-        let whole = Vec.from_fn(outputs.len()) { _ => sound.Sound.silent(rate, 0) }
-        let order = Vec.from_fn(notes.len()) { i => i }
-        order.sort_by_key({ i => frames(notes[i].at, rate) })
-        for n in 0..order.len() {
-            let i = order[n]
-            if n > 0 && !running.reset()? { std.mem.replace(mut running, block.start(rate)?).close() }
-            let made = alone(running, block, pace, notes[i], values, longest) catch { e => fail e.at("note ${i + 1}") }
-            let at = frames(notes[i].at, rate)
-            // Sounds add up, but a control is that of the last note that has begun, as a setting is.
-            for n in 0..outputs.len() { if outputs[n].control.is_some() { whole[n].follow(made[n], at) } else { whole[n].add(made[n], at, 1.0) } }
-        }
-        let length = 0u64
-        for sound in whole { length = std.num.max(length, sound.len()) }
-        if seconds is .Some(seconds) { length = frames(seconds, rate) }
-        for n in 0..outputs.len() { if outputs[n].control.is_some() { whole[n].hold(length) } else { whole[n].resize(length) } }
-        return whole
-    }
+    if block.description.voices == 1 && inputs.is_empty() { return one_by_one(mut running, block, pace, notes, values, seconds, longest)? }
     let notes = hear(notes, block, rate)?
     if seconds is .Some(seconds) { return run(running, block, pace, inputs, values, notes, .Exact(frames(seconds, rate)))? }
-    let least = 0u64
-    for input in inputs { least = std.num.max(least, input.len()) }
-    for note in notes { least = std.num.max(least, note.end) }
+    let least = notes.fold(length(inputs)) { least, note => std.num.max(least, note.end) }
     run(running, block, pace, inputs, values, notes, .UntilOver { least, longest })?
+}
+
+/// That of the longest.
+fn length(sounds: Vec<sound.Sound>) -> u64 { sounds.fold(0u64) { most, sound => std.num.max(most, sound.len()) } }
+
+/// An instrument with one voice plays each note by itself, from how it started. The sounds add up, but a
+/// control is that of the last note that has begun, as a setting is.
+fn one_by_one(mut running: host.Running, block: host.Block, pace: Pace, notes: Vec<Note>, values: Vec<Option<Value>>, seconds: Option<f32>, longest: u64) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
+    let controls = block.description.outputs.map { output => output.control.is_some() }
+    let whole = controls.map { _ => sound.Sound.silent(pace.rate, 0) }
+    let order = Vec.from_fn(notes.len()) { i => i }
+    order.sort_by_key({ i => frames(notes[i].at, pace.rate) })
+    for n in 0..order.len() {
+        let i = order[n]
+        if n > 0 && !running.reset()? { std.mem.replace(mut running, block.start(pace.rate)?).close() }
+        let made = alone(running, block, pace, notes[i], values, longest) catch { e => fail e.at("note ${i + 1}") }
+        let at = frames(notes[i].at, pace.rate)
+        for n in 0..whole.len() { if controls[n] { whole[n].follow(made[n], at) } else { whole[n].add(made[n], at, 1.0) } }
+    }
+    let length = if seconds is .Some(seconds) { frames(seconds, pace.rate) } else { length(whole) }
+    for n in 0..whole.len() { if controls[n] { whole[n].hold(length) } else { whole[n].resize(length) } }
+    whole
 }
 
 fn alone(running: host.Running, block: host.Block, pace: Pace, note: Note, values: Vec<Option<Value>>, longest: u64) -> Vec<sound.Sound> needs { wasm.Wasmtime } fails { compile.Failed } {
     let notes = hear([Note { at: 0.0, length: note.length, settings: note.settings.clone() }], block, pace.rate)?
     let made = run(running, block, pace, [], values, notes, .UntilOver { least: notes[0].end, longest })?
+    let outputs = block.description.outputs
     let end = 0u64
-    for n in 0..made.len() { if block.description.outputs[n].control.is_none() { end = std.num.max(end, made[n].end(QUIET)) } }
+    for n in 0..made.len() { if outputs[n].control.is_none() { end = std.num.max(end, made[n].end(QUIET)) } }
     // A control can go on while nothing is heard.
-    for n in 0..made.len() { made[n].resize(if block.description.outputs[n].control.is_none() { end } else { std.num.max(end, notes[0].end) }) }
+    for n in 0..made.len() { made[n].resize(if outputs[n].control.is_none() { end } else { std.num.max(end, notes[0].end) }) }
     made
 }
 

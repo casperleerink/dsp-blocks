@@ -162,11 +162,15 @@ fn info(block: host.Block) -> str {
     if !description.samples.is_empty() { text.push("\nIts --samples:\n  ${description.samples}\n") }
     if description.outputs.len() > 1 { text.push("\nWhat else comes out:\n") }
     for output in description.outputs.view_of()[1..] {
-        let range = if output.control is .Some(control) { range(control.min, control.max, control.unit) } else { "sound" }
-        text.push("  ${pad(output.name, 12)} ${pad(range, 41)} ${output.about}\n")
+        let kind = if output.control is .Some(control) { range(control.values, control.min, control.max, control.unit) } else { "sound" }
+        text.push("  ${pad(output.name, 12)} ${pad(kind, 48)} ${output.about}\n")
     }
-    let step = description.step
-    text.push("\nMakes ${if step < host.FRAMES { "$step samples at a time, or a multiple of that up to ${host.FRAMES}" } else { "${host.FRAMES} samples at a time" }}.\n")
+    let count = match description.step {
+        1 => "any number of samples at a time, up to ${host.FRAMES}",
+        step if step == host.FRAMES => "$step samples at a time",
+        step => "$step samples at a time, or a multiple of that up to ${host.FRAMES}",
+    }
+    text.push("\nMakes $count. An a-rate value can differ for each, and a k-rate one is the same for all.\n")
     text.push("\n  dsp run ${block.name}")
     for i in 0..description.inputs { text.push(" in${i + 1}.wav") }
     if !description.samples.is_empty() { text.push(" --samples in.json") }
@@ -184,26 +188,27 @@ fn info(block: host.Block) -> str {
 }
 
 fn described(param: host.Param) -> str {
-    "  ${pad(param.name, 12)} ${pad(range(param.min, param.max, param.unit), 24)} default ${pad(measure.short(param.default), 8)} ${param.about}\n"
+    "  ${pad(param.name, 12)} ${pad(range(param.values, param.min, param.max, param.unit), 31)} default ${pad(measure.short(param.default), 8)} ${param.about}\n"
 }
 
-fn range(min: f32, max: f32, unit: str) -> str { "${measure.short(min)} to ${measure.short(max)} $unit" }
+fn range(values: u64, min: f32, max: f32, unit: str) -> str { "${host.rate(values)} ${measure.short(min)} to ${measure.short(max)} $unit" }
 
 /// Which output goes to which file.
 fn outs(block: host.Block, out: Vec<str>) -> Vec<(u64, str)> fails { compile.Failed } {
     require(!out.is_empty(), "say where it goes: -o out.wav")?
     let outs: Vec<(u64, str)> = []
     for text in out {
-        let equals = std.text.find(text, "=") catch { std.NotFound {} => {
+        let parts = std.text.splitn(text, "=", 2)
+        if parts.len() < 2 {
             outs.push((0, text.clone()))
             continue
-        } }
-        let name = text[..equals].clone()
+        }
+        let name = parts[0]
         let .Some(index) = block.description.output(name) else {
             let names = std.text.join(block.description.outputs.map({ output => output.name.clone() }), ", ")
             fail compile.Failed { reason: "`${block.name}` has no output `$name`. It has: $names" }
         }
-        outs.push((index, text[equals + 1..].clone()))
+        outs.push((index, parts[1].clone()))
     }
     outs
 }
@@ -220,10 +225,10 @@ fn play(block: host.Block, arguments: Vec<str>, notes: Option<Vec<render.Note>>,
 
     let values: Vec<Option<render.Value>> = Vec.from_fn(description.params.len()) { _ => .None }
     for argument in arguments {
-        let equals = std.text.find(argument, "=") catch { std.NotFound {} => continue }
-        let name = argument[..equals].clone()
-        let index = render.param(block, name)?
-        values[index] = .Some(render.Value.parse(argument[equals + 1..], description.params[index], rate) catch { e => fail e.at(name) })
+        let parts = std.text.splitn(argument, "=", 2)
+        if parts.len() < 2 { continue }
+        let index = render.param(block, parts[0])?
+        values[index] = .Some(render.Value.parse(parts[1], description.params[index], rate) catch { e => fail e.at(parts[0]) })
     }
 
     require(description.inputs == 0 || !inputs.is_empty(), "`${block.name}` is an effect: give it a sound, in.wav")?
@@ -233,14 +238,18 @@ fn play(block: host.Block, arguments: Vec<str>, notes: Option<Vec<render.Note>>,
     render.play(block, render.Pace { rate, frames }, inputs, notes, values, seconds, tail)?
 }
 
-fn read(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+fn read(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = if path == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.into_vec() } else { std.sys.Fs.read(path)? }
     std.text.from_utf8_lossy(bytes)
 }
 
+fn write(sound: sound.Sound, out: str, found: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
+    sound.write(out)?
+    print("$out: ${measure.fixed(sound.seconds(), 2)} s, $found\n")?
+}
+
 /// Says at once what a render often gets wrong.
 fn save(sound: sound.Sound, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
-    sound.write(out)?
     let peak = sound.peak()
     let note = if peak < 1e-4 {
         "  SILENT"
@@ -249,17 +258,16 @@ fn save(sound: sound.Sound, out: str) needs { std.sys.Fs, std.sys.Stdio } fails 
     } else {
         ""
     }
-    print("$out: ${measure.fixed(sound.seconds(), 2)} s, peak ${measure.fixed(measure.db(peak), 1)} dB$note\n")?
+    write(sound, out, "peak ${measure.fixed(measure.db(peak), 1)} dB$note")?
 }
 
 fn save_control(sound: sound.Sound, control: host.Control, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
-    sound.write(out)?
     let (low, high) = (control.max, control.min)
     for x in sound.sides[0] {
         low = low.min(x)
         high = high.max(x)
     }
-    print("$out: ${measure.fixed(sound.seconds(), 2)} s, from ${measure.fixed(low, 3)} to ${measure.fixed(high, 3)} ${control.unit}\n")?
+    write(sound, out, "from ${measure.fixed(low, 3)} to ${measure.fixed(high, 3)} ${control.unit}")?
 }
 
 fn mix(sounds: Vec<str>, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, std.sys.IoError } {
@@ -294,7 +302,7 @@ fn new(source: str) needs { std.sys.Fs, std.sys.Stdio } fails { compile.Failed, 
         "c" => embedded.TEMPLATE_C.clone(),
         _ => fail compile.Failed { reason: "name it something.blood or something.c" },
     }
-    std.sys.Fs.write(source, std.bytes.of_str(template))?
+    std.sys.write_text(source, template)?
     print("$source: a working block to change. Then: dsp build $source\n")?
 }
 
@@ -314,7 +322,7 @@ fn build(source: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
 fn web(folder: str, blocks: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, wasm.Wasmtime } fails { compile.Failed, std.sys.IoError } {
     require(!blocks.is_empty(), "name the blocks to write")?
     std.sys.Fs.make_dir_all(folder)?
-    std.sys.Fs.write("$folder/dsp-blocks.js", std.bytes.of_str(embedded.SCRIPT))?
+    std.sys.write_text("$folder/dsp-blocks.js", embedded.SCRIPT)?
     for name in blocks {
         let block = host.Block.find(name)?
         std.sys.Fs.write("$folder/${block.name}.wasm", block.wasm)?

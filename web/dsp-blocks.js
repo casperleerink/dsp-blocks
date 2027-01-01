@@ -30,11 +30,11 @@
 //   // A sound to start from, of those that `dsp info synth` shows.
 //   const lead = synth.node({ ...synth.starts.lead, cutoff: 2000 });
 //
-//   // A block can have more outputs than its sound. `follower.outputs` lists them. Here its control
-//   // `envelope` opens a filter: 0 is the 200 Hz it is set to, and 1 is 3800 Hz more.
-//   const voice = follower.node();
-//   const warm = filter.node({ cutoff: 200 });
-//   voice.connect(new GainNode(context, { gain: 3800 }), follower.output("envelope")).connect(warm.parameters.get("cutoff"));
+//   // A block can have more outputs than its sound. `compressor.outputs` lists them. Here its control
+//   // `reduction` takes as many dB of bass out of a choir as the kick pushes the pad down.
+//   const duck = compressor.node({ key: 1, threshold: -30 });
+//   const choir = eq.node();
+//   duck.connect(new GainNode(context, { gain: -1 }), compressor.output("reduction")).connect(choir.parameters.get("bass"));
 //
 //   // How many samples later a sound comes out than it went in, at the rate of the context.
 //   const late = limiter.latency / context.sampleRate;
@@ -65,10 +65,10 @@ export async function loadBlock(context, url, { samples, ready = samples ? 1 : 4
   // As they are in its memory, each an AudioParam: `freq`, or `freq1`, `freq2` where there are more voices.
   const named = (name, number) => (voices > 1 ? `${name}${number}` : name);
   const numbers = Array.from({ length: voices }, (_, index) => index + 1);
-  const rows = [...params, ...numbers.flatMap((number) => voice.map((param) => ({ ...param, name: named(param.name, number) })))].map(
-    (param) => ({ ...param, values: param.automationRate === "a-rate" ? FRAMES : 1 }),
-  );
-  const size = [...outputs, ...rows].reduce((sum, { values }) => sum + values, inputs * 2 * FRAMES);
+  const rows = [...params, ...numbers.flatMap((number) => voice.map((param) => ({ ...param, name: named(param.name, number) })))];
+  const floats = (all) => all.reduce((sum, { values }) => sum + values, 0);
+  const inputsAt = floats(outputs);
+  const size = inputsAt + inputs * 2 * FRAMES + floats(rows);
 
   const at = start(exports, recordings, context.sampleRate);
   if (at % 4 !== 0 || at + size * 4 > exports.memory.buffer.byteLength) {
@@ -85,7 +85,7 @@ export async function loadBlock(context, url, { samples, ready = samples ? 1 : 4
   const bytes = Array.from(new Uint8Array(wasm), (byte) => String.fromCharCode(byte)).join("");
   const spare = recordings ? Math.max(1, ready) : voices > 0 && inputs === 0 ? ready : 0;
   const loads = `${name}-samples`;
-  const given = { name, loads, bytes, outputs, inputs, rows, size, step, part, spare, waits: !!recordings, FRAMES, quiet: 1e-6 };
+  const given = { name, loads, bytes, outputs, inputsAt, inputs, rows, size, step, part, spare, waits: !!recordings, FRAMES, quiet: 1e-6 };
   const source = `(${worklet})(${JSON.stringify(given)}, ${start})`;
   const script = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
   await context.audioWorklet.addModule(script);
@@ -281,7 +281,7 @@ function parse(text) {
       throw new Error(`${reason}, in the description of the block: ${line}`);
     };
     const number = (text) => (text && Number.isFinite(Number(text)) ? Number(text) : fail(`"${text}" is not a number`));
-    const checked = (rate) => (rate === "a-rate" || rate === "k-rate" ? rate : fail("the rate is a-rate or k-rate"));
+    const count = (rate) => (rate === "a-rate" ? FRAMES : rate === "k-rate" ? 1 : fail("the rate is a-rate or k-rate"));
     if (word === "about") found.about = rest.join(" ");
     if (word === "inputs") found.inputs = number(rest[0]);
     if (word === "samples") found.samples = rest.join(" ") || fail("it does not say what they are");
@@ -294,14 +294,15 @@ function parse(text) {
       else {
         const [rate, minValue, maxValue, unit, ...about] = more;
         const control = { minValue: number(minValue), maxValue: number(maxValue), unit };
-        outputs.push({ name, about: about.join(" "), values: checked(rate) === "a-rate" ? FRAMES : 1, control });
+        outputs.push({ name, about: about.join(" "), values: count(rate), control });
       }
     }
     if (word === "param") {
       const [name, automationRate, defaultValue, minValue, maxValue, unit, ...about] = rest;
       (found.voices ? found.voice : found.params).push({
         name,
-        automationRate: checked(automationRate),
+        automationRate,
+        values: count(automationRate),
         defaultValue: number(defaultValue),
         minValue: number(minValue),
         maxValue: number(maxValue),
@@ -325,7 +326,7 @@ function parse(text) {
 }
 
 // Runs on the audio thread, so it sees nothing of this file.
-function worklet({ name, loads, bytes, outputs, inputs, rows, size, step, part, spare, waits, FRAMES, quiet }, start) {
+function worklet({ name, loads, bytes, outputs, inputsAt, inputs, rows, size, step, part, spare, waits, FRAMES, quiet }, start) {
   const module = new WebAssembly.Module(Uint8Array.from(bytes, (byte) => byte.charCodeAt(0)));
   let recordings;
   const begin = () => {
@@ -413,7 +414,7 @@ function worklet({ name, loads, bytes, outputs, inputs, rows, size, step, part, 
       /** Gives the block its next samples. */
       write(connected, settings, start, count) {
         const memory = this.view();
-        let at = outputs.reduce((sum, { values }) => sum + values, 0) + this.filled;
+        let at = inputsAt + this.filled;
         for (let input = 0; input < inputs; input++) {
           for (let side = 0; side < 2; side++) {
             const sound = (connected[input][side] ?? connected[input][0])?.subarray(start, start + count);

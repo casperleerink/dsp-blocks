@@ -236,7 +236,7 @@ fn End.finish(mut own: End, all: [f32; 128], was: f32, analog: f32, rate: f32, m
     let top = block.glide_hz(4700.0 / analog.max(0.1), rate)
     let slow = block.glide_hz(12.0, rate)
     let fast = 0u64
-    for i in 0..output.len {
+    for made in mut output {
         let x = own.down.next(0.0) { _ =>
             let push = block.mix(was, analog, ALONG[fast]).max(0.01)
             let rest = block.bend(0.22 * push)
@@ -246,7 +246,7 @@ fn End.finish(mut own: End, all: [f32; 128], was: f32, analog: f32, rate: f32, m
         }
         own.offset += slow * (x - own.offset)
         own.top += top * (x - own.offset - own.top)
-        output[i] = own.top
+        made = own.top
     }
 }
 

@@ -29,8 +29,8 @@ dsp measure song.wav wet.wav --image song.png
 Some blocks have more outputs than their sound: `dsp info` lists them. Name each that you want with its own `-o`. A control among them, such as an envelope, moves a setting of another block:
 
 ```sh
-dsp run follower drums.wav -o envelope=env.wav                                    # a block of your own with that output
-dsp run filter pad.wav cutoff=env.wav:200:4000 -o opened.wav                      # 0 in the file is 200 Hz, 1 is 4000 Hz
+dsp run compressor pad.wav kick.wav key=1 -o ducked.wav -o reduction=down.wav     # how many dB the kick pushes the pad down
+dsp run eq choir.wav bass=down.wav:0:-1 -o thinner.wav                            # 0 in the file is 0 dB, 1 is -1 dB
 ```
 
 WAV files come out as 32-bit float, so nothing between two steps clips.

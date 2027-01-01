@@ -30,6 +30,14 @@ pub struct Rows {
     pub frames: u32
 }
 
+@repr(C) @derive(Copy, block.Outputs)
+pub struct Outputs {
+    pub output: [[f32; 128]; 2]
+    /// How far it is turned down, before makeup and mix
+    @block.Outputs(min: "0", max: "100", unit: "dB")
+    pub reduction: [f32; 128]
+}
+
 pub struct Block {
     rate: f32
     /// How far it is turned down, in dB.
@@ -38,20 +46,21 @@ pub struct Block {
 
 const KNEE: f32 = 6.0
 
-impl block.Block<Rows> for Block {
+impl block.Block<Rows, Outputs> for Block {
     fn new(rate: f32) -> Block { Block { rate, down: 0.0 } }
 
-    fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
+    fn process(mut own: Block, rows: Rows, mut outputs: Outputs) -> bool {
         let attack = block.glide(rows.attack, own.rate)
         let release = block.glide(rows.release, own.rate)
         for i in 0..rows.frames {
             let level = block.mix(loud(rows.input, i), loud(rows.second, i), rows.key[i])
             let target = over(20.0 * level.max(1e-6).log10() - rows.threshold[i]) * (1.0 - 1.0 / rows.ratio[i])
             own.down += (target - own.down) * (if target > own.down { attack } else { release })
+            outputs.reduction[i] = own.down
             let turned = block.gain(rows.makeup[i] - own.down)
             for side in 0..2 {
                 let dry = rows.input[side][i]
-                output[side][i] = block.mix(dry, dry * turned, rows.mix[i])
+                outputs.output[side][i] = block.mix(dry, dry * turned, rows.mix[i])
             }
         }
         false

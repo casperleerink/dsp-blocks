@@ -56,6 +56,7 @@ impl Outputs for [[f32; 128]; 2] {
     fn first(own: [[f32; 128]; 2]) -> [f32] { own[0] }
 }
 
+@derive(Copy)
 enum Row {
     Sound,
     /// With a value for each sample, or one for all.
@@ -96,8 +97,7 @@ fn both(s: std.meta.Schema, mut b: std.meta.Builder, text: str) -> Vec<std.meta.
         refuse<()>("@repr(C)", "it needs this, as the host finds everything by its place")?
     }
     let text = std.meta.str_lit(mut b, text)
-    let inits: Vec<std.meta.FieldInit> = []
-    for field in s.fields() { inits.push(std.meta.FieldInit { name: field.name.clone(), value: silent(s, mut b, field.ty) }) }
+    let inits = silent_fields(s, mut b, s.fields())
     [
         std.meta.ImplFn { name: "describe", overflow: .Default, body: quote { $text } },
         std.meta.ImplFn { name: "silent", overflow: .Default, body: quote { $(s.target) { ..$inits } } },
@@ -111,8 +111,7 @@ fn silent(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> std.m
             std.meta.push_expr(mut b, .ArrayRepeat { len, value })
         },
         .Named { def, .. } => {
-            let inits: Vec<std.meta.FieldInit> = []
-            for field in fields(s, def) { inits.push(std.meta.FieldInit { name: field.name.clone(), value: silent(s, mut b, field.ty) }) }
+            let inits = silent_fields(s, mut b, fields(s, def))
             quote { $def { ..$inits } }
         },
         .Scalar(.U32) => quote { 0u32 },
@@ -120,37 +119,29 @@ fn silent(s: std.meta.Schema, mut b: std.meta.Builder, ty: std.meta.Ty) -> std.m
     }
 }
 
+fn silent_fields(s: std.meta.Schema, mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> Vec<std.meta.FieldInit> {
+    let inits: Vec<std.meta.FieldInit> = []
+    for field in fields { inits.push(std.meta.FieldInit { name: field.name.clone(), value: silent(s, mut b, field.ty) }) }
+    inits
+}
+
 fn fields(s: std.meta.Schema, def: std.meta.Def) -> Vec<std.meta.Field> {
     if std.meta.def_info(s, def).shape is .Struct { fields, .. } { fields.clone() } else { [] }
 }
 
-fn is_row(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+fn kind(s: std.meta.Schema, ty: std.meta.Ty) -> Option<Row> {
     match std.meta.ty_node(s, ty) {
-        .Array { len, elem } => len == 128 && std.meta.ty_node(s, elem) is .Scalar(.F32),
-        _ => false,
-    }
-}
-
-fn is_sound(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
-    match std.meta.ty_node(s, ty) {
-        .Array { len, elem } => len == 2 && is_row(s, elem),
-        _ => false,
-    }
-}
-
-fn kind(s: std.meta.Schema, field: std.meta.Field) -> Row fails { std.meta.Refused } {
-    if is_row(s, field.ty) { return .Setting(true) }
-    if is_sound(s, field.ty) { return .Sound }
-    match std.meta.ty_node(s, field.ty) {
-        .Scalar(.F32) => return .Setting(false),
-        .Scalar(.U32) => if field.name == "frames" { return .Frames },
-        .Named { def, .. } => return .Voices { count: 1, of: def },
-        .Array { len, elem } => {
-            if std.meta.ty_node(s, elem) is .Named { def, .. } { return .Voices { count: len, of: def } }
+        .Scalar(.F32) => .Some(.Setting(false)),
+        .Scalar(.U32) => .Some(.Frames),
+        .Named { def, .. } => .Some(.Voices { count: 1, of: def }),
+        .Array { len, elem } => match kind(s, elem) {
+            .Some(.Setting(false)) if len == 128 => .Some(.Setting(true)),
+            .Some(.Setting(true)) if len == 2 => .Some(.Sound),
+            .Some(.Voices { count: 1, of }) => .Some(.Voices { count: len, of }),
+            _ => .None,
         },
-        _ => {},
+        _ => .None,
     }
-    refuse<Row>(field.name, "it is a sound, `[[f32; 128]; 2]`, a setting, `[f32; 128]` or `f32`, `voices: [block.Voice; N]`, or `frames: u32`")?
 }
 
 fn refuse<T>(field: str, reason: str) -> T fails { std.meta.Refused } {
@@ -164,27 +155,28 @@ fn description(s: std.meta.Schema) -> str fails { std.meta.Refused } {
     // The host finds everything by its place, so it is in the order of the contract.
     let place = 0u64
     for field in s.fields() {
-        let next = match kind(s, field)? {
-            .Sound => {
+        let next = match kind(s, field.ty) {
+            .Some(.Sound) => {
                 inputs += 1
                 0u64
             },
-            .Setting(moves) => {
+            .Some(.Setting(moves)) => {
                 settings.push(setting(field, moves)?)
                 1u64
             },
-            .Voices { count, of } => {
+            .Some(.Voices { count, of }) => {
                 settings.push("voices $count\n")
                 for field in fields(s, of) {
-                    let .Setting(moves) = kind(s, field)? else { fail std.meta.Refused { field: field.name.clone(), reason: "a voice has only settings" } }
+                    let .Some(.Setting(moves)) = kind(s, field.ty) else { fail std.meta.Refused { field: field.name.clone(), reason: "a voice has only settings" } }
                     settings.push(setting(field, moves)?)
                 }
                 2u64
             },
-            .Frames => {
+            .Some(.Frames) if field.name == "frames" => {
                 settings.push("step ${step(field)?}\n")
                 3u64
             },
+            _ => refuse<u64>(field.name, "it is a sound, `[[f32; 128]; 2]`, a setting, `[f32; 128]` or `f32`, `voices: [block.Voice; N]`, or `frames: u32`")?,
         }
         if next < place || place == next && next >= 2 {
             refuse<()>(field.name, "the order is: sounds that go in, settings, at most one `voices`, and `frames`")?
@@ -204,22 +196,20 @@ fn description(s: std.meta.Schema) -> str fails { std.meta.Refused } {
 /// The text of the contract for all outputs but the first.
 fn others(s: std.meta.Schema) -> str fails { std.meta.Refused } {
     let fields = s.fields()
-    if fields.is_empty() || fields[0].name != "output" || !is_sound(s, fields[0].ty) {
+    if fields.is_empty() || fields[0].name != "output" || !(kind(s, fields[0].ty) is .Some(.Sound)) {
         refuse<()>("output", "the first is `output: [[f32; 128]; 2]`, the sound that every block makes")?
     }
     let text = ""
     for field in fields.view_of()[1..] {
         let about = line(field.doc)
-        if is_sound(s, field.ty) {
-            text.push("output ${field.name} $about\n")
-            continue
+        match kind(s, field.ty) {
+            .Some(.Sound) => text.push("output ${field.name} $about\n"),
+            .Some(.Setting(moves)) => {
+                let words = words(field, moves, ["min", "max", "unit"], "@block.Outputs(min: .., max: .., unit: ..)")?
+                text.push("control $words $about\n")
+            },
+            _ => refuse<()>(field.name, "it is a sound, `[[f32; 128]; 2]`, or a control, `[f32; 128]` or `f32`")?,
         }
-        let moves = is_row(s, field.ty)
-        if !moves && !(std.meta.ty_node(s, field.ty) is .Scalar(.F32)) {
-            refuse<()>(field.name, "it is a sound, `[[f32; 128]; 2]`, or a control, `[f32; 128]` or `f32`")?
-        }
-        let words = words(field, moves, ["min", "max", "unit"], "@block.Outputs(min: .., max: .., unit: ..)")?
-        text.push("control $words $about\n")
     }
     text
 }
@@ -265,6 +255,7 @@ struct Shared<R, O> { output: O, rows: R }
 struct Running<B: std.Storable, R: std.Storable, O: std.Storable> { block: std.Box<B>, shared: std.Box<Shared<R, O>> }
 
 /// Names a block, from which its rows and outputs follow.
+@derive(Copy)
 pub struct Of<B> {}
 
 /// Where a block finds itself again, as Blood has no globals: the very last bytes of the stack.

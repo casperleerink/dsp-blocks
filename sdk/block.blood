@@ -30,8 +30,9 @@ pub trait Block<R, O = [[f32; 128]; 2]> {
     /// Goes back to how `new` left it, without taking memory, and gives true. Then the next note can
     /// play on it at once. Without this each note gets a new block.
     fn reset(mut own: Self) -> bool { false }
-    /// Makes the next samples, all of `output`, or the first `rows.frames` if its rows have that. Gives whether anything can still be heard after them
-    /// once its inputs are silent and its notes are over: `heard` and `Rest` help to know.
+    /// Makes the next samples, all of `output`, or the first `rows.frames` if its rows have that. Gives
+    /// whether anything can still be heard after them once its inputs are silent and its notes are over:
+    /// `heard` and `Rest` help to know.
     fn process(mut own: Self, rows: R, mut output: O) -> bool;
 }
 

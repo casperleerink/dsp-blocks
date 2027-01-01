@@ -223,8 +223,9 @@ test "a block makes as many samples at a time as asked, if it can, and they are 
                 assert (heard.sides[1][i] - i.to_f32() * (1.0 + 1.0 / 480.0)).abs() < 1e-3
             }
         }
-        for (name, frames) in [("made", 33u64), ("made", 0), ("made", 256), ("reverb", 64)] {
-            let asked = if name == "made" { block.clone() } else { host.Block.find(name)? }
+        let blocks = [move block, host.Block.find("reverb")?]
+        for (n, frames) in [(0u64, 33u64), (0, 0), (0, 256), (1, 64)] {
+            let asked = blocks[n]
             let said = try {
                 let _ = render.play(asked, render.Pace { rate: RATE, frames }, [], [], Vec.from_fn(asked.description.params.len()) { _ => .None }, .Some(0.01), 0.0)?
                 ""

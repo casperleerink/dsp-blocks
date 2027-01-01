@@ -152,6 +152,17 @@ test "the limiter holds its ceiling and is not late" {
     }
 }
 
+test "the reduction of a compressor is how far it turns a sound down" {
+    provide { std.Unsafe, std.sys.Host, wasm.Wasmtime } {
+        let compressor = host.Block.find("compressor")?
+        let input = sound.Sound { rate: RATE, sides: [Vec.filled(24000, 1.0), Vec.filled(24000, 1.0)] }
+        let heard = render.play(compressor, render.Pace { rate: RATE }, [input], [], set(compressor, [])?, .None, 0.0)?
+        for i in 0..24000 { assert (heard[0].sides[0][i] - block.gain(-heard[1].sides[0][i])).abs() < 1e-6 }
+        // 18 dB over, of which a ratio of 4 leaves a quarter.
+        assert (heard[1].sides[0][23999] - 13.5).abs() < 0.01
+    }
+}
+
 /// Seconds of noise that dies, different on both sides.
 fn echo(seconds: f32) -> sound.Sound {
     let heard = sound.Sound.silent(RATE, render.frames(seconds, RATE))

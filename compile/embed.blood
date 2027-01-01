@@ -31,16 +31,11 @@ fn write() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { compil
     }
     let work = "../build/blocks"
     std.sys.Fs.remove_tree(work)?
-    let made = std.tasks.par_map_dynamic<str, Option<str>>(sources, 1) { source =>
+    let made = std.tasks.par_map_dynamic<str, Result<(), compile.Failed>>(sources, 1) { source =>
         let name = compile.name(source)
-        try {
-            compile.block(source, sdk, "$work/$name", "$work/$name.wasm")?
-            .None
-        } catch { compile.Failed { reason } => .Some(reason) }
+        try { .Ok(compile.block(source, sdk, "$work/$name", "$work/$name.wasm")?) } catch { e => .Err(e) }
     }
-    for reason in made {
-        if reason is .Some(reason) { fail compile.Failed { reason: reason.clone() } }
-    }
+    for result in move made { result? }
 
     let text = "namespace embedded\n\n"
     for (name, path) in [
@@ -60,7 +55,7 @@ fn write() needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { compil
         text.push("    compile.File { name: \"$name\", text: \"$wasm\" },\n")
     }
     text.push("]\n")
-    std.sys.Fs.write("../src/embedded.blood", std.bytes.of_str(text))?
+    std.sys.write_text("../src/embedded.blood", text)?
 }
 
 /// No file has this end in it.
