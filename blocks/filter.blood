@@ -27,22 +27,26 @@ pub struct Rows {
 /// How often the settings are read.
 const STEP: u64 = 8
 
-pub struct Block { rate: f32, chance: block.Noise, sides: [Side; 2], rest: block.Rest = block.Rest.new() }
+pub struct Block {
+    rate: f32
+    chance: block.Noise
+    sides: [Side; 2]
+    /// Both sides at once.
+    ladders: block.Ladders = block.Ladders.new()
+    oversampled: [block.Oversampled; 2] = [block.Oversampled.new(), block.Oversampled.new()]
+    rest: block.Rest = block.Rest.new()
+}
 
 struct Side {
     late: block.Delay
     clean: [block.Filter; 2] = [block.Filter.new(); 2]
-    ladder: block.Ladder = block.Ladder.new()
-    oversampled: block.Oversampled
     /// In cents. No two of the old filters agreed, and none stood still.
     off: f32
     drift: f32 = 0.0
     drifts_to: f32 = 0.0
 }
 
-fn Side.new(rate: f32, off: f32) -> Side {
-    Side { late: block.Delay.new(block.LATE.to_f32() / rate, rate), oversampled: block.Oversampled.new(), off }
-}
+fn Side.new(rate: f32, off: f32) -> Side { Side { late: block.Delay.new(block.LATE.to_f32() / rate, rate), off } }
 
 impl block.Block<Rows> for Block {
     fn new(rate: f32) -> Block {
@@ -55,32 +59,55 @@ impl block.Block<Rows> for Block {
 
     fn process(mut own: Block, rows: Rows, mut output: [[f32; 128]; 2]) -> bool {
         let seldom = 0.002 * rows.frames.to_f32() / block.FRAMES.to_f32()
-        for side in 0..2 {
-            if own.chance.next() > 1.0 - seldom { own.sides[side].drifts_to = 18.0 * own.chance.next() }
-            for step in 0..rows.frames.to_u64() / STEP { own.sides[side].filter(rows, side, step * STEP, own.rate, mut output[side]) }
+        for side in mut own.sides { if own.chance.next() > 1.0 - seldom { side.drifts_to = 18.0 * own.chance.next() } }
+        let drifts = block.glide(1.8, own.rate / STEP.to_f32())
+        for step in 0..rows.frames.to_u64() / STEP {
+            let start = step * STEP
+            for side in mut own.sides { side.drift += drifts * (side.drifts_to - side.drift) }
+            if rows.analog[start] > 0.5 {
+                own.warm(rows, start, mut output)
+            } else {
+                for side in 0..2 { own.sides[side].clean(rows, side, start, own.rate, mut output[side]) }
+            }
         }
         let analog = rows.analog[rows.frames.to_u64() - STEP] > 0.5
-        let holds = own.sides.any { side => if analog { side.ladder.holds() } else { side.clean.any { filter => filter.holds() } } }
+        let holds = if analog { own.ladders.holds() } else { own.sides.any { side => side.clean.any { filter => filter.holds() } } }
         own.rest.sounds_in([rows.input, output], rows.frames, block.LATE) || holds
     }
 }
 
-fn Side.filter(mut own: Side, rows: Rows, side: u64, start: u64, rate: f32, mut output: [f32; 128]) {
-    let drifts = block.glide(1.8, rate / STEP.to_f32())
-    own.drift += drifts * (own.drifts_to - own.drift)
-    let (cutoff, resonance, kind) = (rows.cutoff[start], rows.resonance[start], rows.kind[start])
-    if rows.analog[start] > 0.5 {
-        let hz = cutoff * ((own.off + own.drift) / 1200.0).exp2()
-        let tuning = block.Tuning.new(hz, resonance, block.TIMES.to_f32() * rate)
-        let push = 1.4 * block.gain(rows.drive[start])
-        // Pushing it changes the colour, not how loud a middling sound is.
-        let level = 0.25 / (0.25 * push).tanh()
-        for i in start..start + STEP {
-            own.late.write(rows.input[side][i])
-            output[i] = own.oversampled.next(rows.input[side][i]) { x => level * part(own.ladder.next(push * x, tuning), kind) }
+fn Block.warm(mut own: Block, rows: Rows, start: u64, mut output: [[f32; 128]; 2]) {
+    let (left, right) = (own.sides[0].tuning(rows, start, own.rate), own.sides[1].tuning(rows, start, own.rate))
+    let (g, resonance) = (two([left.g, right.g]), two([left.resonance, right.resonance]))
+    let push = 1.4 * block.gain(rows.drive[start])
+    // Pushing it changes the colour, not how loud a middling sound is.
+    let level = 0.25 / (0.25 * push).tanh()
+    let (low, band, high) = parts(rows.kind[start])
+    for i in start..start + STEP {
+        let x = [rows.input[0][i], rows.input[1][i]]
+        for side in 0..2 { own.sides[side].late.write(x[side]) }
+        let made = block.next_two(mut own.oversampled, x) { x =>
+            let out = own.ladders.next(block.fours(push) * two(x), g, resonance)
+            let kept = block.fours(level) * (out.low * block.fours(low) + out.band * block.fours(band) + out.high * block.fours(high))
+            [kept.lane(0), kept.lane(1)]
         }
-        return
+        for side in 0..2 { output[side][i] = made[side] }
     }
+}
+
+/// The left and the right, in the first two of four.
+@inline(always)
+fn two(sides: [f32; 2]) -> simd<f32, 4> { std.simd.f32x4.from_array([sides[0], sides[1], 0.0, 0.0]) }
+
+/// That of its ladder.
+fn Side.tuning(own: Side, rows: Rows, start: u64, rate: f32) -> block.Tuning {
+    let hz = rows.cutoff[start] * ((own.off + own.drift) / 1200.0).exp2()
+    block.Tuning.new(hz, rows.resonance[start], block.TIMES.to_f32() * rate)
+}
+
+fn Side.clean(mut own: Side, rows: Rows, side: u64, start: u64, rate: f32, mut output: [f32; 128]) {
+    let (cutoff, resonance) = (rows.cutoff[start], rows.resonance[start])
+    let (low, band, high) = parts(rows.kind[start])
     let peaks = [28.0f32.pow(resonance), 1.0]
     let tunings = [block.Tuning.new(cutoff, 1.0 - 1.0 / peaks[0], rate), block.Tuning.new(cutoff, 0.0, rate)]
     for i in start..start + STEP {
@@ -91,15 +118,11 @@ fn Side.filter(mut own: Side, rows: Rows, side: u64, start: u64, rate: f32, mut 
             let out = own.clean[n].next(x, tunings[n])
             // The rest gives way to half of the peak, as in the ladder.
             let level = 1.0 / peaks[n].sqrt()
-            let band = out.band * std.f32.sqrt(2.0) / peaks[n]
-            x = part(block.Filtered { low: out.low * level, band, high: out.high * level }, kind)
+            x = out.low * level * low + out.band * std.f32.sqrt(2.0) / peaks[n] * band + out.high * level * high
         }
         output[i] = x
     }
 }
 
-/// What the filter keeps.
-@inline
-fn part(out: block.Filtered, kind: f32) -> f32 {
-    out.low * (1.0 - kind).max(0.0) + out.band * (1.0 - (kind - 1.0).abs()) + out.high * (kind - 1.0).max(0.0)
-}
+/// How much the filter keeps of the lows, of the band and of the highs.
+fn parts(kind: f32) -> (f32, f32, f32) { ((1.0 - kind).max(0.0), 1.0 - (kind - 1.0).abs(), (kind - 1.0).max(0.0)) }

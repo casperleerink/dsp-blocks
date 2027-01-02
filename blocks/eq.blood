@@ -57,8 +57,9 @@ pub struct Block {
     /// How far each point is turned down to make room, and the curve, both in dB.
     aside: Vec<f32>
     curve: Vec<f32>
-    /// The filter with that curve.
+    /// The filter, and the curve it has.
     filter: block.Spectrum
+    shaped: Vec<f32>
     fft: block.Fft
     window: Vec<f32>
     segment: Vec<f32>
@@ -138,6 +139,7 @@ impl block.Block<Rows> for Block {
             aside: Vec.filled(count, 0.0)
             curve: Vec.filled(count, 0.0)
             filter: block.Spectrum.new(size / 2 + 1)
+            shaped: Vec.filled(count, std.f32.INFINITY)
             fft: block.Fft.new(size)
             window: hann(2 * step)
             segment: Vec.filled(size, 0.0)
@@ -161,7 +163,7 @@ impl block.Block<Rows> for Block {
             own.filled = 0
             for side in mut own.sides { forget(mut side.made, step) }
             own.listen(rows)
-            own.shape()
+            if own.curve != own.shaped { own.shape() }
             own.play()
             for side in mut own.sides {
                 forget(mut side.input, step)
@@ -185,13 +187,15 @@ fn Block.listen(mut own: Block, rows: Rows) {
         for band in 0..7 { set += bands[band] * own.points[i].bands[band] }
         own.curve[i] = set
     }
-    let room = rows.room
+    if rows.room > 0.0 || own.aside.any({ down => down > 0.0 }) { own.make_room(rows.room) }
+    own.steps += 1
+}
+
+fn Block.make_room(mut own: Block, room: f32) {
     if room > 0.0 {
         if own.steps % SLOW == 0 { own.slow.hear(own.sides, mut own.points) }
         own.quick.hear(own.sides, mut own.points)
     }
-    own.steps += 1
-
     let loudest = -60.0f32
     for point in own.points { loudest = loudest.max(point.level(point.second)) }
     let rate = own.rate / own.step.to_f32()
@@ -219,6 +223,7 @@ fn Point.level(point: Point, loud: f32) -> f32 { 10.0 * (loud + NOTHING).log10()
 
 /// The filter with this curve that is the least late: all of it comes at once or after.
 fn Block.shape(mut own: Block) {
+    let _ = std.slice.copy_from(mut own.shaped, own.curve)
     let half = own.places.len() - 1
     let nepers = std.f32.ln(10.0) / 20.0
     own.spectrum.clear()
