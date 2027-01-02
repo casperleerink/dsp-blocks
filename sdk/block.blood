@@ -267,7 +267,7 @@ pub struct Ladder { priv four: Ladders = Ladders {} }
 pub fn Ladder.new() -> Ladder { Ladder {} }
 
 /// As of a `Filter`.
-pub fn Ladder.holds(ladder: Ladder) -> bool { ladder.four.memory.any { stage => stage.lane(0).abs() > HELD } }
+pub fn Ladder.holds(ladder: Ladder) -> bool { ladder.four.holds() }
 
 @inline
 pub fn Ladder.next(mut ladder: Ladder, x: f32, tuning: Tuning) -> Filtered {
@@ -283,6 +283,11 @@ pub struct Ladders {
     priv memory: [simd<f32, 4>; 4] = [fours(0.0); 4]
     /// What went into the first stage, and what came out of each.
     priv now: [simd<f32, 4>; 5] = [fours(0.0); 5]
+    /// What goes in, and what is made of the tuning.
+    priv x: simd<f32, 4> = fours(0.0)
+    priv g: simd<f32, 4> = fours(0.0)
+    priv back: simd<f32, 4> = fours(0.0)
+    priv settled: simd<f32, 4> = fours(0.0)
 }
 
 @derive(Copy)
@@ -292,51 +297,79 @@ pub struct Four { pub low: simd<f32, 4>, pub band: simd<f32, 4>, pub high: simd<
 @inline(always)
 pub fn fours(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
 
+/// As `x.abs()`, which Blood does one lane at a time.
+@inline(always)
+pub fn size(x: simd<f32, 4>) -> simd<f32, 4> { x.max(-x) }
+
 pub fn Ladders.new() -> Ladders { Ladders {} }
+
+/// Whether any of them does.
+pub fn Ladders.holds(ladders: Ladders) -> bool { ladders.memory.any { stage => size(stage).reduce_max() > HELD } }
 
 pub fn Ladders.clear(mut ladders: Ladders, ladder: u64) {
     for stage in mut ladders.memory { stage = without(stage, ladder) }
     for stage in mut ladders.now { stage = without(stage, ladder) }
 }
 
-fn without(x: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
+/// The same with a 0 in one place.
+pub fn without(x: simd<f32, 4>, lane: u64) -> simd<f32, 4> {
     let lanes = x.to_array()
     lanes[lane] = 0.0
     std.simd.f32x4.from_array(lanes)
 }
 
 pub fn Ladders.next(mut ladders: Ladders, x: simd<f32, 4>, g: simd<f32, 4>, resonance: simd<f32, 4>) -> Four {
+    ladders.enter(x, g, resonance)
+    for _ in 0..SETTLES { ladders.settle() }
+    ladders.leave()
+}
+
+/// How often `Ladders.settle` goes between `enter` and `leave`.
+pub const SETTLES: u64 = 2
+
+/// The start of `next`. Who has many `Ladders` takes each of these steps with all of them before the
+/// next step, as a processor then works on several at once: each waits for itself.
+@inline
+pub fn Ladders.enter(mut ladders: Ladders, x: simd<f32, 4>, g: simd<f32, 4>, resonance: simd<f32, 4>) {
     // No two transistors are the same, so it leans to one side: that gives the even overtones.
     let lean = fours(0.05)
-    let one = fours(1.0)
     let back = fours(4.3) * resonance
+    let whole = fours(1.0) + back
     // It loses its lows as it peaks. This gives half of that back.
-    let x = x * (one + back).sqrt() + lean
-    let settled = lean / (one + back)
-    for stage in mut ladders.memory { stage = stage + settled }
-    for stage in mut ladders.now { stage = stage + settled }
-    // What a stage passes depends on where it ends up, so this starts from the last sample.
-    for _ in 0..2 {
-        let stage = [fours(0.0); 4]
-        let passed = [fours(0.0); 4]
-        let rest = fours(0.0)
-        let through = one
-        for n in 0..4 {
-            stage[n] = one / (one + g * passes(ladders.now[n + 1]))
-            passed[n] = g * passes(ladders.now[n])
-            rest = stage[n] * (ladders.memory[n] + passed[n] * rest)
-            through = through * stage[n] * passed[n]
-        }
-        ladders.now[0] = x - back * (rest + through * x) / (one + back * through)
-        for n in 0..4 {
-            ladders.now[n + 1] = stage[n] * (ladders.memory[n] + passed[n] * ladders.now[n])
-        }
+    ladders.x = x * whole.sqrt() + lean
+    ladders.g = g
+    ladders.back = back
+    ladders.settled = lean / whole
+    for stage in mut ladders.memory { stage = stage + ladders.settled }
+    for stage in mut ladders.now { stage = stage + ladders.settled }
+}
+
+/// What a stage passes depends on where it ends up, so this starts from where it was.
+@inline
+pub fn Ladders.settle(mut ladders: Ladders) {
+    let one = fours(1.0)
+    let Ladders { x, g, back, .. } = ladders
+    let stage = [fours(0.0); 4]
+    let passed = [fours(0.0); 4]
+    let rest = fours(0.0)
+    let through = one
+    for n in 0..4 {
+        stage[n] = one / (one + g * passes(ladders.now[n + 1]))
+        passed[n] = g * passes(ladders.now[n])
+        rest = stage[n] * (ladders.memory[n] + passed[n] * rest)
+        through = through * stage[n] * passed[n]
     }
+    ladders.now[0] = x - back * (rest + through * x) / (one + back * through)
+    for n in 0..4 { ladders.now[n + 1] = stage[n] * (ladders.memory[n] + passed[n] * ladders.now[n]) }
+}
+
+@inline
+pub fn Ladders.leave(mut ladders: Ladders) -> Four {
     for n in 0..4 { ladders.memory[n] = fours(2.0) * ladders.now[n + 1] - ladders.memory[n] }
     let bent = [fours(0.0); 5]
     for n in 0..5 { bent[n] = ladders.now[n] * passes(ladders.now[n]) }
-    for stage in mut ladders.memory { stage = stage - settled }
-    for stage in mut ladders.now { stage = stage - settled }
+    for stage in mut ladders.memory { stage = stage - ladders.settled }
+    for stage in mut ladders.now { stage = stage - ladders.settled }
     Four {
         low: ladders.now[4]
         band: fours(3.0) * (bent[2] - fours(2.0) * bent[3] + bent[4])
@@ -349,7 +382,7 @@ pub fn Ladders.next(mut ladders: Ladders, x: simd<f32, 4>, g: simd<f32, 4>, reso
 fn passes(x: simd<f32, 4>) -> simd<f32, 4> {
     let a = x * x
     let near = ((a + fours(105.0)) * a + fours(945.0)) / ((fours(15.0) * a + fours(420.0)) * a + fours(945.0))
-    near.min(fours(1.0) / (x.abs() + fours(1e-9)))
+    near.min(fours(1.0) / (size(x) + fours(1e-9)))
 }
 
 /// How a circuit gives way as it is pushed: close to `tanh`.
@@ -357,7 +390,9 @@ fn passes(x: simd<f32, 4>) -> simd<f32, 4> {
 pub fn bend(x: f32) -> f32 {
     let a = x * x
     let near = ((a + 105.0) * a + 945.0) / ((15.0 * a + 420.0) * a + 945.0)
-    x * near.min(1.0 / (x.abs() + 1e-9))
+    let most = 1.0 / (x.abs() + 1e-9)
+    // The `min` of `f32` minds what is no number, which is slower.
+    x * (if near < most { near } else { most })
 }
 
 /// How many samples later a sound comes out of an `Oversampled`.
@@ -416,18 +451,72 @@ fn bessel(x: f32) -> f32 {
 
 @inline
 pub fn Oversampled.next(mut own: Oversampled, x: f32, bend: f32 -> f32) -> f32 {
+    own.hear(x)
+    let out = 0.0f32
+    for part in 0..TIMES {
+        own.keep(bend(own.between(part)))
+        if part == 0 { out = own.made() }
+    }
+    out
+}
+
+/// The same for two sounds that bend at once, such as both sides in one `Ladders`.
+@inline
+pub fn next_two(mut both: [Oversampled; 2], x: [f32; 2], bend: [f32; 2] -> [f32; 2]) -> [f32; 2] {
+    let out = [0.0f32; 2]
+    for n in 0..2 { both[n].hear(x[n]) }
+    for part in 0..TIMES {
+        let bent = bend([both[0].between(part), both[1].between(part)])
+        for n in 0..2 {
+            both[n].keep(bent[n])
+            if part == 0 { out[n] = both[n].made() }
+        }
+    }
+    out
+}
+
+/// Only the way down, of what was made at the higher rate.
+@inline
+pub fn Oversampled.down(mut own: Oversampled, fast: [f32; 4]) -> f32 {
+    let out = 0.0f32
+    for part in 0..TIMES {
+        own.keep(fast[part])
+        if part == 0 { out = own.made() }
+    }
+    out
+}
+
+@inline
+fn Oversampled.hear(mut own: Oversampled, x: f32) {
     own.slow_at = if own.slow_at == 0 { SLOW - 1 } else { own.slow_at - 1 }
     own.slow[own.slow_at] = x
     own.slow[own.slow_at + SLOW] = x
-    let out = 0.0f32
-    for part in 0..TIMES {
-        let bent = bend(dot(own.rise[part], own.slow[own.slow_at..own.slow_at + SLOW]))
-        own.fast_at = if own.fast_at == 0 { TAPS - 1 } else { own.fast_at - 1 }
-        own.fast[own.fast_at] = bent
-        own.fast[own.fast_at + TAPS] = bent
-        if part == 0 { out = dot(own.fall, own.fast[own.fast_at..own.fast_at + TAPS]) }
+}
+
+/// What the sound is at one of the `TIMES` of a sample.
+@inline
+fn Oversampled.between(own: Oversampled, part: u64) -> f32 { filtered(own.rise[part], own.slow[own.slow_at..own.slow_at + SLOW]) }
+
+@inline
+fn Oversampled.keep(mut own: Oversampled, bent: f32) {
+    own.fast_at = if own.fast_at == 0 { TAPS - 1 } else { own.fast_at - 1 }
+    own.fast[own.fast_at] = bent
+    own.fast[own.fast_at + TAPS] = bent
+}
+
+@inline
+fn Oversampled.made(own: Oversampled) -> f32 { filtered(own.fall, own.fast[own.fast_at..own.fast_at + TAPS]) }
+
+/// A `dot` of a multiple of 16 and one more. It keeps four sums, so that none waits for the one before it.
+fn filtered(a: [f32], b: [f32]) -> f32 {
+    let b = b[..a.len]
+    let sums = [fours(0.0); 4]
+    let i = 0u64
+    while i + 16 <= a.len {
+        for n in 0..4 { sums[n] = sums[n] + std.simd.f32x4.load_slice(a, i + 4 * n) * std.simd.f32x4.load_slice(b, i + 4 * n) }
+        i += 16
     }
-    out
+    (sums[0] + sums[1] + (sums[2] + sums[3])).reduce_add() + a[i] * b[i]
 }
 
 /// The sum of the products, four at a time.

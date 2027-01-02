@@ -138,6 +138,7 @@ const STEP: u64 = 32
 const FAST: u64 = STEP * block.TIMES
 /// Notes go through their filters four at a time.
 const GROUP: u64 = 4
+const GROUPS: u64 = NOTES / GROUP
 const NOTES: u64 = 16
 const COPIES: u64 = 8
 const PARTIALS: u64 = 48
@@ -173,7 +174,7 @@ impl block.Block<Rows> for Block {
     fn new(rate: f32) -> Block {
         Block {
             rate
-            groups: Vec.from_fn(NOTES / GROUP) { group => Group { players: Vec.from_fn(GROUP) { index => Player.new(group * GROUP + index) } } }
+            groups: Vec.from_fn(GROUPS) { group => Group { players: Vec.from_fn(GROUP) { index => Player.new(group * GROUP + index) } } }
             ends: [End { down: block.Oversampled.new() }, End { down: block.Oversampled.new() }]
         }
     }
@@ -183,7 +184,7 @@ impl block.Block<Rows> for Block {
         own.begun = [0; 16]
         own.count = 0
         own.analog = 0.0
-        for number in 0..NOTES / GROUP { own.groups[number].clear(number) }
+        for number in 0..GROUPS { own.groups[number].clear(number) }
         for end in mut own.ends {
             end.down.clear()
             end.top = 0.0
@@ -209,16 +210,15 @@ impl block.Block<Rows> for Block {
             }
             let solo = rows.solo[end] > 0.5
             let all = [[0.0f32; 128]; 2]
-            for number in 0..NOTES / GROUP {
-                let sounds = false
+            for number in 0..GROUPS {
                 for place in 0..GROUP {
                     let index = number * GROUP + place
                     let row = if solo { last } else { index }
                     let note = if solo && index > 0 { 0 } else { own.begun[row] }
-                    if own.groups[number].play(place, note, row, rows, end, own.rate) { sounds = true }
+                    own.groups[number].play(place, note, row, rows, end, own.rate)
                 }
-                if sounds { own.groups[number].sound(mut all) }
             }
+            own.sound(mut all)
             for side in 0..2 {
                 own.ends[side].finish(all[side], own.analog, rows.analog[end], own.rate, mut output[side][start..=end])
             }
@@ -235,15 +235,16 @@ struct End { down: block.Oversampled, top: f32 = 0.0, offset: f32 = 0.0 }
 fn End.finish(mut own: End, all: [f32; 128], was: f32, analog: f32, rate: f32, mut output: [f32]) {
     let top = block.glide_hz(4700.0 / analog.max(0.1), rate)
     let slow = block.glide_hz(12.0, rate)
+    let bent = [0.0f32; 128]
+    for i in 0..FAST {
+        let push = above(block.mix(was, analog, ALONG[i]) - 0.01) + 0.01
+        let rest = block.bend(0.22 * push)
+        bent[i] = (block.bend(push * all[i] + 0.22 * push) - rest) / (push * (1.0 - rest * rest))
+    }
     let fast = 0u64
     for made in mut output {
-        let x = own.down.next(0.0) { _ =>
-            let push = block.mix(was, analog, ALONG[fast]).max(0.01)
-            let rest = block.bend(0.22 * push)
-            let bent = (block.bend(push * all[fast] + 0.22 * push) - rest) / (push * (1.0 - rest * rest))
-            fast += 1
-            bent
-        }
+        let x = own.down.down([bent[fast], bent[fast + 1], bent[fast + 2], bent[fast + 3]])
+        fast += block.TIMES
         own.offset += slow * (x - own.offset)
         own.top += top * (x - own.offset - own.top)
         made = own.top
@@ -253,37 +254,51 @@ fn End.finish(mut own: End, all: [f32; 128], was: f32, analog: f32, rate: f32, m
 /// Four players and their filters.
 struct Group {
     players: Vec<Player>
-    /// Left and right, each with what left the filters last, and the part of it that stands still.
-    ladders: [block.Ladders; 2] = [block.Ladders.new(); 2]
-    made: [[f32; 4]; 2] = [[0.0; 4]; 2]
-    rest: [[f32; 4]; 2] = [[0.0; 4]; 2]
+    /// Left and right.
+    filters: [Filters; 2] = [Filters {}; 2]
+}
+
+/// Those of four players on one side.
+@derive(Copy)
+struct Filters {
+    ladders: block.Ladders = block.Ladders.new()
+    /// What left them last, and the part of it that stands still.
+    made: simd<f32, 4> = block.fours(0.0)
+    rest: simd<f32, 4> = block.fours(0.0)
 }
 
 fn Group.clear(mut own: Group, number: u64) {
     for index in 0..GROUP { own.players[index] = Player.new(number * GROUP + index) }
-    own.ladders = [block.Ladders.new(); 2]
-    own.made = [[0.0; 4]; 2]
-    own.rest = [[0.0; 4]; 2]
+    own.filters = [Filters {}; 2]
 }
 
-/// Gives whether the player makes any sound.
-fn Group.play(mut own: Group, place: u64, note: u32, row: u64, rows: Rows, i: u64, rate: f32) -> bool {
-    let slept = !own.players[place].sounds
+fn Group.play(mut own: Group, place: u64, note: u32, row: u64, rows: Rows, i: u64, rate: f32) {
+    let sounded = own.players[place].sounds
     own.players[place].play(note, row, rows, i, rate)
-    if slept && own.players[place].sounds {
-        for side in 0..2 {
-            own.ladders[side].clear(place)
-            own.made[side][place] = 0.0
-            own.rest[side][place] = 0.0
-        }
-    }
-    own.players[place].sounds
+    if sounded && !own.players[place].sounds { for filters in mut own.filters { filters.clear(place) } }
 }
 
-fn Group.sound(mut own: Group, mut all: [[f32; 128]; 2]) {
-    let waves = [[[0.0f32; 128]; 2]; 4]
+fn Filters.clear(mut own: Filters, place: u64) {
+    own.ladders.clear(place)
+    own.made = block.without(own.made, place)
+    own.rest = block.without(own.rest, place)
+}
+
+/// Whether a sound is still in them, or what stood still has yet to fade: that comes back with the feedback.
+fn Filters.holds(own: Filters) -> bool { own.ladders.holds() || block.size(own.rest).reduce_max() > 1e-6 }
+
+fn Block.sound(mut own: Block, mut all: [[f32; 128]; 2]) {
+    let waves = [[[[0.0f32; 128]; 2]; 4]; 4]
+    for number in 0..GROUPS { own.groups[number].start(mut waves[number]) }
+    own.filter(mut waves)
+    for number in 0..GROUPS { own.groups[number].end(mut waves[number], mut all) }
+}
+
+fn Group.start(mut own: Group, mut waves: [[[f32; 128]; 2]; 4]) {
     for n in 0..GROUP { if own.players[n].sounds { own.players[n].sound(mut waves[n]) } }
-    for side in 0..2 { own.filter(side, mut waves) }
+}
+
+fn Group.end(mut own: Group, mut waves: [[[f32; 128]; 2]; 4], mut all: [[f32; 128]; 2]) {
     for n in 0..GROUP {
         let (from, to) = (own.players[n].last.body, own.players[n].next.body)
         if own.players[n].sounds && from + to > 0.0 {
@@ -291,37 +306,85 @@ fn Group.sound(mut own: Group, mut all: [[f32; 128]; 2]) {
         } else if own.players[n].body.loud > 0.0 {
             own.players[n].body = Body {}
         }
-        for side in 0..2 { for i in 0..FAST { all[side][i] += waves[n][side][i] } }
+        if own.players[n].sounds { for side in 0..2 { for i in 0..FAST { all[side][i] += waves[n][side][i] } } }
     }
 }
 
-fn Group.filter(mut own: Group, side: u64, mut waves: [[[f32; 128]; 2]; 4]) {
-    // Where each part of the filters is, and how far it goes in a sample.
-    let (now, step) = ([block.fours(0.0); 8], [block.fours(0.0); 8])
-    for part in 0..8 {
-        let (from, to) = ([0.0f32; 4], [0.0f32; 4])
+/// Whether its filters have nothing to do.
+fn Group.rests(own: Group) -> bool { !own.players.any({ player => player.fed }) && !own.filters.any({ filters => filters.holds() }) }
+
+/// Whether its left and right differ. If not, one will do for both.
+fn Group.apart(own: Group) -> bool { own.players.any({ player => player.apart }) }
+
+/// The filters of a group on one side, at work.
+@derive(Copy)
+struct Work {
+    group: u64 = 0
+    side: u64 = 0
+    filters: Filters = Filters {}
+    /// Where each part is, and how far it goes in a sample.
+    now: [simd<f32, 4>; 7] = [block.fours(0.0); 7]
+    step: [simd<f32, 4>; 7] = [block.fours(0.0); 7]
+}
+
+fn Group.work(own: Group, group: u64, side: u64) -> Work {
+    let work = Work { group, side, filters: own.filters[side] }
+    for part in 0..7 {
+        let (from, step) = ([0.0f32; 4], [0.0f32; 4])
         for n in 0..GROUP {
-            from[n] = own.players[n].last.filter(side)[part]
-            to[n] = (own.players[n].next.filter(side)[part] - from[n]) / FAST.to_f32()
+            from[n] = own.players[n].last.filter()[part]
+            step[n] = (own.players[n].next.filter()[part] - from[n]) / FAST.to_f32()
         }
-        now[part] = std.simd.f32x4.from_array(from)
-        step[part] = std.simd.f32x4.from_array(to)
+        work.now[part] = std.simd.f32x4.from_array(from)
+        work.step[part] = std.simd.f32x4.from_array(step)
     }
-    let made = std.simd.f32x4.from_array(own.made[side])
-    let rest = std.simd.f32x4.from_array(own.rest[side])
+    work
+}
+
+fn Block.filter(mut own: Block, mut waves: [[[[f32; 128]; 2]; 4]; 4]) {
+    let all = [Work {}; 8]
+    let count = 0u64
+    for group in 0..GROUPS {
+        if own.groups[group].rests() { continue }
+        for side in 0..(if own.groups[group].apart() { 2u64 } else { 1 }) {
+            all[count] = own.groups[group].work(group, side)
+            count += 1
+        }
+    }
+    run(mut all[0..count], mut waves)
+    for work in all[0..count] {
+        let Work { group, side, filters, .. } = work
+        let sides = if own.groups[group].apart() { side..side + 1 } else { 0..2u64 }
+        for other in sides { own.groups[group].filters[other] = filters }
+        for n in 0..GROUP {
+            let made = waves[group][n][side]
+            for other in sides {
+                let (from, to) = (own.groups[group].players[n].last.out[other], own.groups[group].players[n].next.out[other])
+                for i in 0..FAST { waves[group][n][other][i] = made[i] * block.mix(from, to, ALONG[i]) }
+            }
+        }
+    }
+}
+
+@inline(never)
+fn run(mut all: [Work], mut waves: [[[[f32; 128]; 2]; 4]; 4]) {
     for i in 0..FAST {
-        for part in 0..8 { now[part] = now[part] + step[part] }
-        let wave = std.simd.f32x4.from_array([waves[0][side][i], waves[1][side][i], waves[2][side][i], waves[3][side][i]])
-        let around = now[1] * (made - rest)
-        let x = now[0] * wave + around / (block.fours(1.0) + around.abs())
-        let parts = own.ladders[side].next(x, now[2], now[3])
-        made = now[4] * parts.low + now[5] * parts.band + now[6] * parts.high
-        rest = rest + block.fours(0.0004) * (made - rest)
-        let out = made * now[7]
-        for n in 0..GROUP { waves[n][side][i] = out.lane(n) }
+        for work in mut all {
+            for part in 0..7 { work.now[part] = work.now[part] + work.step[part] }
+            let Work { group, side, filters, now, .. } = work
+            let wave = std.simd.f32x4.from_array([waves[group][0][side][i], waves[group][1][side][i], waves[group][2][side][i], waves[group][3][side][i]])
+            let around = now[1] * (filters.made - filters.rest)
+            work.filters.ladders.enter(now[0] * wave + around / (block.fours(1.0) + block.size(around)), now[2], now[3])
+        }
+        for _ in 0..block.SETTLES { for work in mut all { work.filters.ladders.settle() } }
+        for work in mut all {
+            let parts = work.filters.ladders.leave()
+            let made = work.now[4] * parts.low + work.now[5] * parts.band + work.now[6] * parts.high
+            work.filters.made = made
+            work.filters.rest = work.filters.rest + block.fours(0.0004) * (made - work.filters.rest)
+            for n in 0..GROUP { waves[work.group][n][work.side][i] = made.lane(n) }
+        }
     }
-    own.made[side] = made.to_array()
-    own.rest[side] = rest.to_array()
 }
 
 struct Player {
@@ -331,6 +394,10 @@ struct Player {
     row: u64
     note: u32 = 0
     sounds: bool = false
+    /// Whether left and right have differed before the filter since it began to sound.
+    apart: bool = false
+    /// Whether anything goes into its filter, or it can sing by itself.
+    fed: bool = false
     /// Seconds in this note, and in this phrase.
     now: f32 = 0.0
     phrase: f32 = 0.0
@@ -428,10 +495,12 @@ struct Moment {
     body: f32 = 0.0
 }
 
-/// What the filter on one side hears of it.
-fn Moment.filter(own: Moment, side: u64) -> [f32; 8] {
-    [own.push, own.feedback, own.g, own.resonance, own.kinds[0], own.kinds[1], own.kinds[2], own.out[side]]
+/// What the filters hear of it.
+fn Moment.filter(own: Moment) -> [f32; 7] {
+    [own.push, own.feedback, own.g, own.resonance, own.kinds[0], own.kinds[1], own.kinds[2]]
 }
+
+fn Moment.feeds(own: Moment) -> bool { own.mix.any { part => part > 0.0 } || own.feedback > 0.0 || own.resonance > 0.9 }
 
 fn Player.new(index: u64) -> Player {
     let chance = block.Noise.new(index.to_u32() * 2711 + 17)
@@ -453,6 +522,8 @@ fn Player.play(mut own: Player, note: u32, row: u64, rows: Rows, i: u64, rate: f
     if !held && own.level.level < 1e-4 && own.body.loud < 3e-5 {
         own.note = 0
         own.sounds = false
+        own.apart = false
+        own.fed = false
         own.last = Moment {}
         own.next = Moment {}
         return
@@ -525,6 +596,8 @@ fn Player.play(mut own: Player, note: u32, row: u64, rows: Rows, i: u64, rate: f
     }
     own.last = if own.sounds { own.next } else { Moment { out: [0.0; 2], ..to } }
     own.next = to
+    own.apart = own.apart || to.wide > 0.0
+    own.fed = own.last.feeds() || to.feeds()
     own.sounds = true
 }
 
