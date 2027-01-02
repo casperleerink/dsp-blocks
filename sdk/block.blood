@@ -498,7 +498,7 @@ pub struct Fft {
     priv next: Spectrum
 }
 
-pub fn Fft.new(size: u64) -> Fft {
+pub fn Fft.new(size: u64) -> Fft requires size >= 32 && size == power_of_2(size) {
     let half = size / 2
     let turn = std.f64.TAU / size.to_f64()
     Fft {
@@ -568,66 +568,83 @@ pub fn Fft.inverse(mut fft: Fft, spectrum: Spectrum, mut sound: [f32]) {
 
 /// Transforms `now`, by Stockham: four parts into one at a time, and four numbers at once.
 fn Fft.run(mut fft: Fft) {
-    let quarter = fft.half / 4
-    let width = 1u64
-    while width <= quarter {
+    first_pass(fft.now.re, fft.now.im, fft.cos, fft.sin, mut fft.next.re, mut fft.next.im)
+    std.mem.swap(mut fft.now, mut fft.next)
+    let width = 4u64
+    while width <= fft.half / 4 {
         pass(fft.now.re, fft.now.im, fft.cos, fft.sin, width, mut fft.next.re, mut fft.next.im)
         std.mem.swap(mut fft.now, mut fft.next)
         width *= 4
     }
     if width < fft.half {
-        for i in 0..width {
-            let (a_re, a_im, b_re, b_im) = (fft.now.re[i], fft.now.im[i], fft.now.re[width + i], fft.now.im[width + i])
-            fft.now.re[i] = a_re + b_re
-            fft.now.im[i] = a_im + b_im
-            fft.now.re[width + i] = a_re - b_re
-            fft.now.im[width + i] = a_im - b_im
+        last_pass(fft.now.re, fft.now.im, mut fft.next.re, mut fft.next.im)
+        std.mem.swap(mut fft.now, mut fft.next)
+    }
+}
+
+/// Four parts into one, of which each number has a turn of its own.
+fn first_pass(re: [f32], im: [f32], cos: [f32], sin: [f32], mut to_re: [f32], mut to_im: [f32]) {
+    let quarter = re.len / 4
+    for four in 0..quarter / 4 {
+        let i = 4 * four
+        let (a, b, c, d) = (load(re, im, i), load(re, im, quarter + i), load(re, im, 2 * quarter + i), load(re, im, 3 * quarter + i))
+        let (p, q, r, s) = quarters(a, b, c, d, turns(cos, sin, 2 * i, 2), turns(cos, sin, 4 * i, 4), turns(cos, sin, 6 * i, 6))
+        // The first of each four, then the second of each, and so on.
+        for lane in 0..4 {
+            let made = Complex { re: across_lanes(p.re, q.re, r.re, s.re, lane), im: across_lanes(p.im, q.im, r.im, s.im, lane) }
+            made.store(mut to_re, mut to_im, 4 * (i + lane))
         }
     }
 }
 
+/// Four parts into one, of which `width` numbers next to each other share a turn.
 fn pass(re: [f32], im: [f32], cos: [f32], sin: [f32], width: u64, mut to_re: [f32], mut to_im: [f32]) {
     let quarter = re.len / 4
-    let block = std.num.max(width, 4)
-    let from = 0u64
-    while from < quarter {
-        // The numbers next to each other share a turn, but for the first time.
-        let apart = if width == 1 { 2u64 } else { 0 }
-        let one = turns(cos, sin, 2 * from, apart)
-        let two = turns(cos, sin, 4 * from, 2 * apart)
-        let three = turns(cos, sin, 6 * from, 3 * apart)
-        let i = from
-        while i < from + block {
-            let (a, b) = (load(re, im, i), load(re, im, quarter + i))
-            let (c, d) = (load(re, im, 2 * quarter + i), load(re, im, 3 * quarter + i))
-            let (ac, across, bd, other) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
-            // A quarter of a turn back.
-            let down = Complex { re: other.im, im: -other.re }
-            let (p, q) = (ac.add(bd), across.add(down).back(one))
-            let (r, s) = (ac.sub(bd).back(two), across.sub(down).back(three))
-            if width > 1 {
-                let to = 3 * from + i
-                p.store(mut to_re, mut to_im, to)
-                q.store(mut to_re, mut to_im, to + width)
-                r.store(mut to_re, mut to_im, to + 2 * width)
-                s.store(mut to_re, mut to_im, to + 3 * width)
-            } else {
-                // The first of each four, then the second of each, and so on.
-                for lane in 0..4 {
-                    let made = Complex { re: across_lanes(p.re, q.re, r.re, s.re, lane), im: across_lanes(p.im, q.im, r.im, s.im, lane) }
-                    made.store(mut to_re, mut to_im, 4 * (i + lane))
-                }
-            }
-            i += 4
+    for group in 0..quarter / width {
+        let from = group * width
+        let (one, two, three) = (turn(cos, sin, 2 * from), turn(cos, sin, 4 * from), turn(cos, sin, 6 * from))
+        let (a_re, a_im) = (re[from..from + width], im[from..from + width])
+        let (b_re, b_im) = (re[quarter + from..quarter + from + width], im[quarter + from..quarter + from + width])
+        let (c_re, c_im) = (re[2 * quarter + from..2 * quarter + from + width], im[2 * quarter + from..2 * quarter + from + width])
+        let (d_re, d_im) = (re[3 * quarter + from..3 * quarter + from + width], im[3 * quarter + from..3 * quarter + from + width])
+        for four in 0..width / 4 {
+            let i = 4 * four
+            let (p, q, r, s) = quarters(load(a_re, a_im, i), load(b_re, b_im, i), load(c_re, c_im, i), load(d_re, d_im, i), one, two, three)
+            p.store(mut to_re, mut to_im, 4 * from + i)
+            q.store(mut to_re, mut to_im, 4 * from + width + i)
+            r.store(mut to_re, mut to_im, 4 * from + 2 * width + i)
+            s.store(mut to_re, mut to_im, 4 * from + 3 * width + i)
         }
-        from += block
     }
 }
+
+/// Two parts into one, without a turn.
+fn last_pass(re: [f32], im: [f32], mut to_re: [f32], mut to_im: [f32]) {
+    let half = re.len / 2
+    for four in 0..half / 4 {
+        let i = 4 * four
+        let (a, b) = (load(re, im, i), load(re, im, half + i))
+        a.add(b).store(mut to_re, mut to_im, i)
+        a.sub(b).store(mut to_re, mut to_im, half + i)
+    }
+}
+
+/// The transform of four numbers, of which the last three then go back by a turn.
+@inline(always)
+fn quarters(a: Complex, b: Complex, c: Complex, d: Complex, one: Complex, two: Complex, three: Complex) -> (Complex, Complex, Complex, Complex) {
+    let (ac, across, bd, other) = (a.add(c), a.sub(c), b.add(d), b.sub(d))
+    // A quarter of a turn back.
+    let down = Complex { re: other.im, im: -other.re }
+    (ac.add(bd), across.add(down).back(one), ac.sub(bd).back(two), across.sub(down).back(three))
+}
+
+/// The cosine and sine of one turn, four times.
+@inline(always)
+fn turn(cos: [f32], sin: [f32], at: u64) -> Complex { Complex { re: fours(cos[at]), im: fours(sin[at]) } }
 
 /// The cosine and sine of four turns that are `apart`.
 @inline(always)
 fn turns(cos: [f32], sin: [f32], at: u64, apart: u64) -> Complex {
-    if apart == 0 { return Complex { re: fours(cos[at]), im: fours(sin[at]) } }
     let (re, im) = ([0.0f32; 4], [0.0f32; 4])
     for lane in 0..4 {
         re[lane] = cos[at + apart * lane]
